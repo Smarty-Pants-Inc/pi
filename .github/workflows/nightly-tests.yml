@@ -22,11 +22,11 @@ jobs:
       CI: 'true'
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd83
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Set up Node
-        uses: actions/setup-node@6044e13b5dc448c55e2357c3f8041765b52364a3
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: '22.23.2'
       - name: Install system dependencies
