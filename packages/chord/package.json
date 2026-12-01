@@ -39,7 +39,7 @@
 	"scripts": {
 		"clean": "shx rm -rf dist",
 		"build": "tsc -p tsconfig.build.json",
-		"test": "vitest --run",
+		"test": "node ../../.github/ci/test-schedule.mjs vitest",
 		"prepublishOnly": "npm run clean && npm run build"
 	},
 	"keywords": [
