@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+schedule="${1:-per-change}"
+case "$schedule" in
+	per-change|nightly) ;;
+	*) printf 'Unknown test schedule: %s\n' "$schedule" >&2; exit 2 ;;
+esac
+
 # Isolate user resources, credentials, temporary files, and tool configuration.
 temp_parent="${TMPDIR:-/tmp}"
 temp_parent="${temp_parent%/}"
@@ -59,6 +65,7 @@ test_env=(
 	"NPM_CONFIG_USERCONFIG=$test_root/npm-userconfig"
 	"NPM_CONFIG_GLOBALCONFIG=$test_root/npm-globalconfig"
 	"NPM_CONFIG_CACHE=$test_root/cache/npm"
+	"PI_TEST_SCHEDULE=$schedule"
 	"PI_NO_LOCAL_LLM=1"
 	"AWS_EC2_METADATA_DISABLED=true"
 )
@@ -75,5 +82,11 @@ for name in CI GITHUB_ACTIONS; do
 	[[ -z "$value" ]] || test_env+=("$name=$value")
 done
 
-echo "Running tests without API keys in isolated home: $test_root/home"
-env -i "${test_env[@]}" npm test
+echo "Running $schedule tests without API keys in isolated home: $test_root/home"
+if [[ "$schedule" == nightly ]]; then
+	# The nightly export-heap file opts in to its two bounded child-process checks.
+	test_env+=("PI_HEAVY_TESTS=1")
+	env -i "${test_env[@]}" node .github/ci/test-schedule.mjs nightly
+else
+	env -i "${test_env[@]}" npm test
+fi
