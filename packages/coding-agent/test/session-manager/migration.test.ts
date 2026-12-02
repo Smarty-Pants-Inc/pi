@@ -2,9 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { type FileEntry, migrateSessionEntries } from "../../src/core/session-manager.ts";
 
 const uuids = vi.hoisted(() => [] as string[]);
-vi.mock("crypto", async importOriginal => {
+vi.mock("crypto", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("crypto")>();
-	return { ...actual, randomUUID: () => (uuids.shift() as ReturnType<typeof actual.randomUUID>) ?? actual.randomUUID() };
+	return {
+		...actual,
+		randomUUID: () => (uuids.shift() as ReturnType<typeof actual.randomUUID>) ?? actual.randomUUID(),
+	};
 });
 
 describe("migrateSessionEntries", () => {
@@ -47,11 +50,23 @@ describe("migrateSessionEntries", () => {
 	});
 
 	it("gives every migrated entry a distinct id when short ids collide", () => {
-		uuids.push("aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002", "bbbbbbbb-0000-4000-8000-000000000003");
+		uuids.push(
+			"aaaaaaaa-0000-4000-8000-000000000001",
+			"aaaaaaaa-0000-4000-8000-000000000002",
+			"bbbbbbbb-0000-4000-8000-000000000003",
+		);
 		const entries: FileEntry[] = [
 			{ type: "session", id: "sess-1", timestamp: "2025-01-01T00:00:00Z", cwd: "/tmp" },
-			{ type: "message", timestamp: "2025-01-01T00:00:01Z", message: { role: "user", content: "one", timestamp: 1 } },
-			{ type: "message", timestamp: "2025-01-01T00:00:02Z", message: { role: "user", content: "two", timestamp: 2 } },
+			{
+				type: "message",
+				timestamp: "2025-01-01T00:00:01Z",
+				message: { role: "user", content: "one", timestamp: 1 },
+			},
+			{
+				type: "message",
+				timestamp: "2025-01-01T00:00:02Z",
+				message: { role: "user", content: "two", timestamp: 2 },
+			},
 		] as FileEntry[];
 
 		migrateSessionEntries(entries);
