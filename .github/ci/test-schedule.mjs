@@ -56,11 +56,16 @@ if (runner === "vitest") {
 	}
 } else throw new Error(`Unknown test runner: ${runner}`);
 
+// Run every command, so one red group cannot hide the groups after it.
+let exitCode = 0;
 for (const command of commands) {
 	if (process.env.PI_TEST_LIST === "1") console.log(JSON.stringify(command));
 	else {
 		const result = spawnSync(command.command, command.argv, { cwd: command.cwd, stdio: "inherit" });
 		if (result.error) throw result.error;
-		if (result.status !== 0) process.exit(result.status ?? 1);
+		const status = result.status ?? 1;
+		console.error(`test-schedule: ${status === 0 ? "PASS" : `FAIL (${result.signal ?? status})`} ${slash(relative(root, command.cwd)) || "."}: ${command.argv.join(" ")}`);
+		if (status !== 0 && exitCode === 0) exitCode = status;
 	}
 }
+process.exit(exitCode);
