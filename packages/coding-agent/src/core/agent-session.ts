@@ -5841,7 +5841,7 @@ export class AgentSession {
 		} catch (error) {
 			if (!isCompactionTimeout(error, primarySignal)) throw error;
 			// Expired primary auth cannot issue a late primary request. compact() admits
-			// the same single fallback before invoking the already-expired primary.
+			// the configured single fallback, if any, before invoking the already-expired primary.
 			request = { model, thinkingLevel: this.thinkingLevel };
 		}
 		const callbacks = this._summarizationRetryCallbacks({ source: "compaction", reason });
@@ -5863,35 +5863,38 @@ export class AgentSession {
 					COMPACTION_RETRY_POLICY,
 					callbacks,
 					undefined, // sessionId
-					{
-						signal,
-						start: budget.startFallback,
-						resolve: async (fallbackSignal) => {
-							const reference = this.settingsManager.getCompactionFallbackModel();
-							const slash = reference.indexOf("/");
-							const fallback = this._modelRuntime.getModel(
-								reference.slice(0, slash),
-								reference.slice(slash + 1),
-							);
-							if (!fallback) throw new Error(`Unknown compaction fallback model: ${reference}`);
-							if (
-								!this.settingsManager.isModelAllowed(fallback) ||
-								!this._modelRuntime.isModelAllowed(fallback)
-							) {
-								throw new Error(`Compaction fallback model denied by model policy: ${reference}`);
+					// Without an explicit fallback model, the primary's own failure ends compaction.
+					this.settingsManager.hasCompactionFallbackModel()
+						? {
+								signal,
+								start: budget.startFallback,
+								resolve: async (fallbackSignal) => {
+									const reference = this.settingsManager.getCompactionFallbackModel();
+									const slash = reference.indexOf("/");
+									const fallback = this._modelRuntime.getModel(
+										reference.slice(0, slash),
+										reference.slice(slash + 1),
+									);
+									if (!fallback) throw new Error(`Unknown compaction fallback model: ${reference}`);
+									if (
+										!this.settingsManager.isModelAllowed(fallback) ||
+										!this._modelRuntime.isModelAllowed(fallback)
+									) {
+										throw new Error(`Compaction fallback model denied by model policy: ${reference}`);
+									}
+									const request = await this._getSummarizationRequestAuth(fallback, fallbackSignal, true);
+									if (
+										!this.settingsManager.isModelAllowed(request.model) ||
+										!this._modelRuntime.isModelAllowed(request.model)
+									) {
+										throw new Error(
+											`Resolved compaction fallback model denied by model policy: ${request.model.provider}/${request.model.id}`,
+										);
+									}
+									return request;
+								},
 							}
-							const request = await this._getSummarizationRequestAuth(fallback, fallbackSignal, true);
-							if (
-								!this.settingsManager.isModelAllowed(request.model) ||
-								!this._modelRuntime.isModelAllowed(request.model)
-							) {
-								throw new Error(
-									`Resolved compaction fallback model denied by model policy: ${request.model.provider}/${request.model.id}`,
-								);
-							}
-							return request;
-						},
-					},
+						: undefined,
 				),
 				signal,
 			);

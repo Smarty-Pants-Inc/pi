@@ -893,9 +893,14 @@ export class SettingsManager {
 		return this.getCompactionTokenSetting("keepRecentTokens", model);
 	}
 
+	/** Compaction fallback is off unless a person sets compaction.fallbackModel. */
+	hasCompactionFallbackModel(): boolean {
+		return this.settings.compaction?.fallbackModel !== undefined;
+	}
+
 	/** Resolve lazily so invalid fallback configuration cannot break a successful primary summary. */
 	getCompactionFallbackModel(): string {
-		const reference = this.settings.compaction?.fallbackModel ?? SETTINGS_DEFAULTS.compaction.fallbackModel;
+		const reference = this.settings.compaction?.fallbackModel;
 		if (typeof reference !== "string" || !/^[^/\s]+\/\S+$/.test(reference)) {
 			throw new Error(`Invalid compaction.fallbackModel setting: ${String(reference)}. Expected provider/modelId.`);
 		}
