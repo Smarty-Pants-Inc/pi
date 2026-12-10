@@ -118,9 +118,8 @@
         },
         "fallbackModel": {
           "type": "string",
-          "description": "Exact provider/modelId used for one compaction-only request after primary transient retries or deadline exhaustion. Does not change the selected main model.",
-          "pattern": "^[^/\\s]+/\\S+$",
-          "default": "cliproxyapi-anthropic/claude-opus-5-5"
+          "description": "Exact provider/modelId used for one compaction-only request after primary transient retries or deadline exhaustion. Off by default. Does not change the selected main model.",
+          "pattern": "^[^/\\s]+/\\S+$"
         },
         "modelOverrides": {
           "type": "object",

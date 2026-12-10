@@ -46,9 +46,8 @@ const CompactionSettingsSchema = Type.Object({
 	fallbackModel: Type.Optional(
 		Type.String({
 			description:
-				"Exact provider/modelId used for one compaction-only request after primary transient retries or deadline exhaustion. Does not change the selected main model.",
+				"Exact provider/modelId used for one compaction-only request after primary transient retries or deadline exhaustion. Off by default. Does not change the selected main model.",
 			pattern: "^[^/\\s]+/\\S+$",
-			default: SETTINGS_DEFAULTS.compaction.fallbackModel,
 		}),
 	),
 	modelOverrides: Type.Optional(

@@ -61,7 +61,8 @@ function transient(model: Model<string>) {
 async function fixture(
 	script: Script,
 	options: {
-		fallbackModel?: string;
+		/** `null` leaves compaction.fallbackModel unset. */
+		fallbackModel?: string | null;
 		missingKey?: boolean;
 		previous?: boolean;
 		previousAtTurnStart?: string;
@@ -110,7 +111,7 @@ async function fixture(
 			enabled: true,
 			keepRecentTokens: 1,
 			reserveTokens: 1024,
-			fallbackModel: options.fallbackModel ?? fallbackReference,
+			...(options.fallbackModel !== null ? { fallbackModel: options.fallbackModel ?? fallbackReference } : {}),
 		},
 		retry: { enabled: false, maxRetries: 99, baseDelayMs: 0 },
 	});
@@ -228,12 +229,13 @@ describe("native compaction single fallback", () => {
 		);
 	});
 
-	it("publishes the central default and optional schema setting without reducing reserves", () => {
+	// No built-in fallback model; only an explicit setting enables one.
+	it("leaves the fallback model off by default without reducing reserves", () => {
 		const settings = SettingsManager.inMemory();
-		expect(settings.getCompactionFallbackModel()).toBe(SETTINGS_DEFAULTS.compaction.fallbackModel);
-		expect(SettingsSchema.properties.compaction.properties.fallbackModel).toMatchObject({
-			default: SETTINGS_DEFAULTS.compaction.fallbackModel,
-		});
+		expect(settings.hasCompactionFallbackModel()).toBe(false);
+		expect(() => settings.getCompactionFallbackModel()).toThrow("Invalid compaction.fallbackModel setting");
+		expect(SETTINGS_DEFAULTS.compaction).not.toHaveProperty("fallbackModel");
+		expect(SettingsSchema.properties.compaction.properties.fallbackModel).not.toHaveProperty("default");
 		expect(settings.getCompactionSettings()).toEqual({
 			enabled: true,
 			reserveTokens: 16384,
@@ -328,6 +330,48 @@ describe("native compaction single fallback", () => {
 		expect(prompts).not.toContain("Checkpoint output allowance");
 		expect(prompts).toContain("every active requirement");
 		expect(f.events.filter((event) => event.type === "summarization_retry_scheduled")).toHaveLength(2);
+	});
+
+	// Without a configured fallback, the primary's own error ends compaction.
+	it("makes no fallback request and shows the primary error when no fallback model is set", async () => {
+		const f = await fixture(({ model }) => transient(model), { fallbackModel: null });
+		const result = await settle(f.session.compact());
+		if (!("error" in result)) throw new Error("Expected primary compaction failure");
+		expect(result.error).not.toBeInstanceOf(AggregateError);
+		expect(String(result.error)).toContain("503 overloaded");
+		expect(String(result.error)).not.toContain("fallback");
+		expect(f.requests.map(({ model }) => model.id)).toEqual([primary.id, primary.id, primary.id]);
+		expect(f.events.at(-1)).toMatchObject({
+			type: "compaction_end",
+			aborted: false,
+			willRetry: false,
+			errorMessage: expect.stringContaining("503 overloaded"),
+		});
+		expect(f.events.at(-1)).not.toMatchObject({ errorMessage: expect.stringContaining("fallback") });
+		expect(f.failedEvents).toHaveLength(1);
+		expect(f.manager.getEntries().filter((entry) => entry.type === "compaction")).toEqual([]);
+		await vi.advanceTimersByTimeAsync(30 * 60_000);
+		expect(f.requests).toHaveLength(3);
+	});
+
+	// Primary deadline expiry without a configured fallback ends compaction.
+	it("ends at the primary deadline with no second request when no fallback model is set", async () => {
+		const f = await fixture(({ model }) => (model.id === primary.id ? "hang" : response(model)), {
+			fallbackModel: null,
+		});
+		const result = await settle(f.session.compact(), 5 * 60_000);
+		if (!("error" in result)) throw new Error("Expected primary deadline failure");
+		expect(String(result.error)).toContain("Primary compaction exceeded its 300000ms deadline");
+		expect(String(result.error)).not.toContain("fallback");
+		expect(f.requests.map(({ model }) => model.id)).toEqual([primary.id]);
+		expect(f.events.at(-1)).toMatchObject({
+			type: "compaction_end",
+			aborted: false,
+			errorMessage: expect.stringContaining("300000ms deadline"),
+		});
+		await vi.advanceTimersByTimeAsync(30 * 60_000);
+		expect(f.requests).toHaveLength(1);
+		expect(f.manager.getEntries().filter((entry) => entry.type === "compaction")).toEqual([]);
 	});
 
 	it("does not resolve malformed fallback configuration when primary succeeds", async () => {
