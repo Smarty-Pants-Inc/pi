@@ -144,11 +144,13 @@ For split user-message spans, Pi generates two summaries and merges them:
 
 ### Failures, Cancellation, and Deadline
 
-Manual and automatic session compaction use a **five-minute primary phase and a four-minute fallback phase** by default. Preparation hooks, authentication, history and turn-prefix summaries, retries, and retry backoff share the primary phase; finishing a request or starting a retry does not reset it. The configured phases together cannot exceed nine minutes. Expiry reports a compaction failure; explicit cancellation reports an aborted compaction. Late summary results cannot append a checkpoint.
+Manual and automatic session compaction use a **300 s primary phase** by default, plus a 240 s fallback phase only when `compaction.fallbackModel` is set. Preparation hooks, authentication, history and turn-prefix summaries, retries, and retry backoff share the primary phase; finishing a request or starting a retry does not reset it. The configured phases together cannot exceed 540 s. Expiry reports a compaction failure; explicit cancellation reports an aborted compaction. Late summary results cannot append a checkpoint.
 
 Built-in manual and automatic compaction allow **two transient retries shared across history and turn-prefix summaries**, in addition to each summary's initial call. A one-summary compaction therefore makes at most three attempts. A split compaction that needs both summaries starts with two initial calls and can use up to two additional retry calls across them. Retries use the existing classifier and exponential backoff per summary: two retries on one summary wait 2s then 4s, while one retry in each summary waits 2s for each. Failed partial text or thinking can be discarded and retried for tool-free summaries; failed partial summaries never become checkpoints. This does not permit ordinary assistant turns or tool-call output to replay. Non-retryable failures and cancellation are not retried. Ordinary agent and branch-summary requests still use `settings.retry`; changing that setting does not change compaction's allowance.
 
-After an eligible retryable primary failure or primary deadline expiry, Pi allows **one fallback-model request for the entire operation**, with no fallback retry. For a split compaction, that request sees the original history, original turn prefix, and previous summary together. It does not repeat preparation or substitute a partial summary for the original input. The fallback budget includes its model/authentication setup. The selected main model and its model-change history do not change. Unknown, denied, or unauthenticated fallback models fail visibly; deterministic provider errors, incomplete length-capped summaries, and operator cancellation do not admit fallback.
+Compaction has **no fallback model by default**: a primary failure or primary deadline expiry ends the compaction and shows the primary's own error. No other model is asked.
+
+When a person sets `compaction.fallbackModel`, an eligible retryable primary failure or primary deadline expiry allows **one fallback-model request for the entire operation**, with no fallback retry. For a split compaction, that request sees the original history, original turn prefix, and previous summary together. It does not repeat preparation or substitute a partial summary for the original input. The fallback budget includes its model/authentication setup. The selected main model and its model-change history do not change. Unknown, denied, or unauthenticated fallback models fail visibly; deterministic provider errors, incomplete length-capped summaries, and operator cancellation do not admit fallback.
 
 Summary requests use the model's output limit through the provider layer, not a fixed checkpoint allowance. This applies to history, turn-prefix, fallback, and branch summaries. Existing `compaction.maxSummaryTokens` settings are accepted but ignored. Pi does not reject a completed checkpoint for exceeding an arbitrary summary-size estimate; incomplete length-capped provider responses still fail.
 
@@ -469,8 +471,7 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
     "reserveTokens": 16384,
     "keepRecentTokens": 20000,
     "primaryTimeoutMs": 300000,
-    "fallbackTimeoutMs": 240000,
-    "fallbackModel": "cliproxyapi-anthropic/claude-opus-5-5"
+    "fallbackTimeoutMs": 240000
   }
 }
 ```
@@ -482,8 +483,8 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
 | `keepRecentTokens` | `20000` | Recent tokens to keep (not summarized) |
 | `maxSummaryTokens` | Ignored | Deprecated; accepted for existing settings files without limiting summary output |
 | `primaryTimeoutMs` | `300000` | Shared primary phase budget in milliseconds |
-| `fallbackTimeoutMs` | `240000` | Single fallback phase budget in milliseconds |
-| `fallbackModel` | `cliproxyapi-anthropic/claude-opus-5-5` | Exact provider/model ID used only for compaction fallback |
+| `fallbackTimeoutMs` | `240000` | Single fallback phase budget in milliseconds; used only when `fallbackModel` is set |
+| `fallbackModel` | None (off) | Exact provider/model ID used only for compaction fallback. Unset means no fallback |
 
 Timeout settings must be positive safe integers whose sum is at most 540000 milliseconds. They bound native waits, not remote computation or billing when a provider ignores cancellation.
 

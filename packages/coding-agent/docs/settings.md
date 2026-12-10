@@ -97,6 +97,7 @@ CLI tool options override this setting for one invocation. `--tools` with only `
 | `compaction.reserveTokens` | number | `16384` | Free context tokens below which auto-compaction starts. |
 | `compaction.keepRecentTokens` | number | `20000` | Recent tokens retained without summarization. |
 | `compaction.modelOverrides` | object | None | Per-model token settings keyed by exact `provider/modelId`. |
+| `compaction.fallbackModel` | string | None (off) | Exact `provider/modelId` for one compaction-only request after the primary summary fails. Unset means a primary failure ends compaction with its own error. |
 
 <a id="per-model-compaction-overrides"></a>
 
