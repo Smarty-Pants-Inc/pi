@@ -16,6 +16,7 @@ describe("compaction observer history isolation", () => {
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", (event) => {
+						const revisionBeforeObserver = h.sessionManager.revision();
 						held.push(event);
 						originalLength = event.branchEntries.length;
 						const entry = event.branchEntries.find((item) => item.id === customId);
@@ -29,16 +30,19 @@ describe("compaction observer history isolation", () => {
 						}).toThrow(TypeError);
 						expect(Reflect.set(event, "_fabricCompaction", true)).toBe(true);
 						event.preparation.fileOps.read.add("observer-only");
+						expect(h.sessionManager.revision()).toBe(revisionBeforeObserver);
 					});
 				},
 				(pi) => {
 					pi.on("session_before_compact", (event) => {
+						const revisionBeforeObserver = h.sessionManager.revision();
 						held.push(event);
 						expect(event.branchEntries).toBe(held[0].branchEntries);
 						expect(event.branchEntries.length).toBe(originalLength);
 						expect(event.preparation).not.toBe(held[0].preparation);
 						expect(event.preparation.fileOps.read.has("observer-only")).toBe(false);
 						expect(Reflect.has(event, "_fabricCompaction")).toBe(false);
+						expect(h.sessionManager.revision()).toBe(revisionBeforeObserver);
 						return { cancel: true };
 					});
 				},
@@ -49,8 +53,9 @@ describe("compaction observer history isolation", () => {
 			customId = h.sessionManager.appendCustomEntry("state", { nested: [1] });
 			h.sessionManager.appendMessage({ role: "user", content: "recent content ".repeat(100), timestamp: 2 });
 			await h.session.bindExtensions({ onError: (error) => errors.push(error.error) });
-			const bytes = readFileSync(h.sessionManager.getSessionFile()!);
-			const before = JSON.stringify(h.sessionManager.getEntries());
+			const file = h.sessionManager.getSessionFile()!;
+			const bytes = readFileSync(file);
+			const originalEntries = structuredClone(h.sessionManager.getEntries());
 			const revision = h.sessionManager.revision();
 			await expect(h.session.compact()).rejects.toThrow("Compaction cancelled");
 			expect(errors).toEqual([]);
@@ -61,9 +66,45 @@ describe("compaction observer history isolation", () => {
 			expect(() => {
 				entry.data = "late mutation";
 			}).toThrow(TypeError);
-			expect(JSON.stringify(h.sessionManager.getEntries())).toBe(before);
-			expect(h.sessionManager.revision()).toBe(revision);
-			expect(readFileSync(h.sessionManager.getSessionFile()!)).toEqual(bytes);
+			const entries = h.sessionManager.getEntries();
+			expect(entries.slice(0, originalEntries.length)).toEqual(originalEntries);
+			const suffix = entries.slice(originalEntries.length);
+			expect(suffix).toHaveLength(2);
+			const [outcomeEntry, queueEntry] = suffix;
+			if (outcomeEntry?.type !== "custom" || queueEntry?.type !== "custom") {
+				throw new Error("missing compaction outcome and queue entries");
+			}
+			expect(outcomeEntry).toEqual({
+				type: "custom",
+				id: expect.any(String),
+				parentId: originalEntries.at(-1)?.id ?? null,
+				timestamp: expect.any(String),
+				customType: "pi.compaction-outcome",
+				data: {
+					version: 1,
+					reason: "manual",
+					outcome: "aborted",
+					observedAt: expect.any(Number),
+					queued: { steer: 0, followUp: 0 },
+					held: { steer: 0, followUp: 0 },
+				},
+			});
+			expect(queueEntry).toEqual({
+				type: "custom",
+				id: expect.any(String),
+				parentId: outcomeEntry.id,
+				timestamp: expect.any(String),
+				customType: "pi.compaction-queue",
+				data: {
+					version: 1,
+					outcomeId: outcomeEntry.id,
+					phase: "idle",
+					queued: { steer: 0, followUp: 0 },
+					pendingSince: null,
+				},
+			});
+			expect(h.sessionManager.revision()).toBeGreaterThan(revision);
+			expect(readFileSync(file).subarray(0, bytes.length)).toEqual(bytes);
 			expect(h.getPendingResponseCount()).toBe(0);
 		} finally {
 			await h.cleanup();

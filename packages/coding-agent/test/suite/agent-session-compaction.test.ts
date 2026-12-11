@@ -1494,7 +1494,7 @@ describe("AgentSession compaction characterization", () => {
 		);
 	});
 
-	it("cancels in-progress manual compaction without changing persisted history", async () => {
+	it("cancels in-progress manual compaction while preserving prior history and recording receipts", async () => {
 		const { harness, compactionStarted } = await createAbortableCompactionHarness(true);
 		harnesses.push(harness);
 		const manager = harness.sessionManager;
@@ -1503,6 +1503,7 @@ describe("AgentSession compaction characterization", () => {
 		const beforeBytes = readFileSync(file);
 		const header = structuredClone(manager.getHeader());
 		const entries = structuredClone(manager.getEntries());
+		const revision = manager.revision();
 		const messages = structuredClone(harness.session.messages);
 		const leaf = manager.getLeafId();
 		const originalId = manager.getSessionId();
@@ -1510,13 +1511,54 @@ describe("AgentSession compaction characterization", () => {
 		const compactPromise = harness.session.compact();
 		const compactExpectation = expect(compactPromise).rejects.toThrow("Compaction cancelled");
 		await compactionStarted;
+		expect(readFileSync(file)).toEqual(beforeBytes);
+		expect(manager.getEntries()).toEqual(entries);
+		expect(manager.revision()).toBe(revision);
 		harness.session.abortCompaction();
 		await compactExpectation;
 
-		expect(readFileSync(file)).toEqual(beforeBytes);
+		const currentBytes = readFileSync(file);
+		const currentEntries = manager.getEntries();
+		expect(currentBytes.subarray(0, beforeBytes.length)).toEqual(beforeBytes);
+		expect(currentEntries.slice(0, entries.length)).toEqual(entries);
+		const suffix = currentEntries.slice(entries.length);
+		expect(suffix).toHaveLength(2);
+		const [outcomeEntry, queueEntry] = suffix;
+		if (outcomeEntry?.type !== "custom" || queueEntry?.type !== "custom") {
+			throw new Error("missing compaction outcome and queue entries");
+		}
+		expect(outcomeEntry).toEqual({
+			type: "custom",
+			id: expect.any(String),
+			parentId: leaf,
+			timestamp: expect.any(String),
+			customType: "pi.compaction-outcome",
+			data: {
+				version: 1,
+				reason: "manual",
+				outcome: "aborted",
+				observedAt: expect.any(Number),
+				queued: { steer: 0, followUp: 0 },
+				held: { steer: 0, followUp: 0 },
+			},
+		});
+		expect(queueEntry).toEqual({
+			type: "custom",
+			id: expect.any(String),
+			parentId: outcomeEntry.id,
+			timestamp: expect.any(String),
+			customType: "pi.compaction-queue",
+			data: {
+				version: 1,
+				outcomeId: outcomeEntry.id,
+				phase: "idle",
+				queued: { steer: 0, followUp: 0 },
+				pendingSince: null,
+			},
+		});
+		expect(manager.revision()).toBeGreaterThan(revision);
 		expect(manager.getHeader()).toEqual(header);
-		expect(manager.getEntries()).toEqual(entries);
-		expect(manager.getLeafId()).toBe(leaf);
+		expect(manager.getLeafId()).toBe(queueEntry.id);
 		expect(manager.getSessionId()).toBe(originalId);
 		expect(manager.getSessionFile()).toBe(file);
 		expect(harness.session.sessionManager).toBe(manager);
