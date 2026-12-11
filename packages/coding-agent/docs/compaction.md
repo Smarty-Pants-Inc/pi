@@ -162,6 +162,21 @@ The phase deadlines abort requests and stop the native compaction phase waits. T
 
 Print mode observes the existing terminal `compaction_end` event. A non-aborted failure exits nonzero even when the last ordinary assistant response succeeded or an extension caught the compaction error. Later print prompts are not submitted; existing `input_rejected` records return their text and attachments. JSON mode does not add a new terminal event type. Fabric's optional `fabric.session.compaction_failed` alarm is best-effort mesh publication, not a watchdog-delivery receipt; it does not start another compaction.
 
+### Reading Compaction Failures from Session History
+
+A [session JSONL](session-format.md) can contain these native `type: "custom"` entries; no extension or event subscription is required. They do not contribute to model context, move the compaction cut, or count as checkpoints.
+
+| `customType` | `data` (version `1`) |
+|---|---|
+| `pi.compaction-outcome` | `reason`: `manual`, `threshold`, or `overflow`; `outcome`: `failed` or `aborted`; `observedAt`: Unix milliseconds when the attempt ended; `queued` and `held`: counts by `steer` and `followUp`. `queued` counts the native queues, including custom messages; `held` separately counts input in admission, preflight or model-switch holding paths. Both are transient snapshots, taken before failure notifications and any subsequent input retention. |
+| `pi.compaction-queue` | `outcomeId`: the outcome entry's `id`; `phase`: `idle` or `clear`; `queued`: counts by `steer` and `followUp`; `pendingSince`: Unix milliseconds when the oldest still-observed occurrence was first seen pending at idle, or `null` when none remain. The entry's `timestamp` dates this observation. |
+
+Follow the current branch and use its newest outcome and the last matching queue observation in append order. For example, an overflow failure can report zero native queued items, then the first `idle` observation can report three after the rejected trigger and its followers are retained. At the first idle boundary, Pi observes all occurrences still in the native queues, not messages already handed to the loop. Later idle observations for that outcome count only those same occurrences that remain. A new failed attempt gets its own observation even when counts match; it includes any newly pending occurrences while preserving the age of overlapping ones. `pendingSince` is a lower bound on queue age, not an enqueue time. It advances when the oldest observed items leave, becomes `null` when none remain, and starts fresh for new items without overlap or after session restart or branch change away from the outcome.
+
+An empty `idle` observation ends the pending record but does not prove provider dispatch: native consumption and other removal can both empty a queue. A `clear` observation records an explicit `AgentSession.clearQueue()` at idle; it does not report delivery. Check live state before treating a nonzero observation as still pending. A timestamp alone cannot prove liveness, and unrelated enqueues and removals do not produce a general queue journal. Absent or unmatched observations mean unknown, not empty or stuck. This metadata does not persist or replay the queued input.
+
+To avoid interfering with fitting work, Pi appends these records at idle, using the existing session writer. Process exit or a journal write failure can leave them missing. Successful compaction is represented by the existing `compaction` entry; a no-op, exhausted recovery without another attempt, or error after trying to append a checkpoint does not produce a failure record here. The separately fenced original-owner compaction continues to use its existing receipt. These records contain counts and categories only, not input, attachments or provider errors.
+
 ### Cut Point Rules
 
 Valid cut points are:

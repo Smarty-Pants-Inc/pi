@@ -87,6 +87,8 @@ import { generateBugReportSummary } from "./bug-report.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
 import {
 	assertContextFitsWindow,
+	COMPACTION_OUTCOME_TYPE,
+	COMPACTION_QUEUE_TYPE,
 	type CompactionPreparation,
 	type CompactionResult,
 	type CompactionSettings,
@@ -97,6 +99,7 @@ import {
 	estimateProjectedContextTokens,
 	estimateTokens,
 	generateBranchSummary,
+	getCompactionTip,
 	isCompactionTimeout,
 	prepareCompaction,
 	shouldCompact,
@@ -227,6 +230,7 @@ import {
 
 const appendOriginalCompaction = SessionManager.prototype.appendCompaction;
 const appendOriginalContextEdit = SessionManager.prototype.appendContextEdit;
+const appendCompactionTelemetry = SessionManager.prototype.appendCustomEntry;
 const originalCompactionSessions = new WeakMap<
 	AgentSession,
 	{
@@ -528,6 +532,30 @@ const ANTHROPIC_FALLBACK_PROMPT_RETRY_LIMIT = 3;
 // Boolean values retain the continuation decision; failures must not look like
 // a skipped check or successful compaction with nothing queued.
 type CompactionOutcome = boolean | "failed" | "aborted";
+type CompactionQueueCounts = Record<"steer" | "followUp", number>;
+
+interface CompactionFailureData {
+	version: 1;
+	reason: SessionCompactFailedEvent["reason"];
+	outcome: "failed" | "aborted";
+	observedAt: number;
+	queued: CompactionQueueCounts;
+	held: CompactionQueueCounts;
+}
+
+interface CompactionFailureDraft {
+	sessionId: string;
+	leafId: string | null;
+	data: CompactionFailureData;
+}
+
+interface CompactionQueueData {
+	version: 1;
+	outcomeId: string;
+	phase: "idle" | "clear";
+	queued: CompactionQueueCounts;
+	pendingSince: number | null;
+}
 
 /** One opt-in submission, carried explicitly until its live user message exists. */
 interface UserMessageSubmission {
@@ -708,6 +736,12 @@ export class AgentSession {
 	private readonly _ingressQueuedMessages = new Map<AgentMessage, { displayIndex: number }>();
 
 	// Compaction state
+	readonly #compactionFailures: CompactionFailureDraft[] = [];
+	#observedCompactionQueue?: {
+		outcomeId: string;
+		sessionId: string;
+		occurrences: Map<number, number>;
+	};
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	/** Public completion callbacks still belong to the encompassing compaction turn. */
@@ -1945,7 +1979,91 @@ export class AgentSession {
 		return this._idleWaitPromise;
 	}
 
+	#captureCompactionFailure(reason: CompactionFailureData["reason"], aborted: boolean): CompactionFailureDraft {
+		const held: CompactionQueueCounts = { steer: 0, followUp: 0 };
+		for (const { input } of this._inputAdmissions) {
+			if (input?.mode === "steer" || input?.mode === "followUp") held[input.mode]++;
+		}
+		for (const { deliverAs } of [...this._triggeredBehindPreflight, ...this._modelSwitchDispatches.values()]) {
+			held[deliverAs === "followUp" ? "followUp" : "steer"]++;
+		}
+		return {
+			sessionId: this.sessionId,
+			leafId: this.sessionManager.getLeafId(),
+			data: {
+				version: 1,
+				reason,
+				outcome: aborted ? "aborted" : "failed",
+				observedAt: Date.now(),
+				queued: {
+					steer: this.#originalAgent.getQueuedMessages("steer").length,
+					followUp: this.#originalAgent.getQueuedMessages("followUp").length,
+				},
+				held,
+			},
+		};
+	}
+
+	#observeCompactionQueue(phase: CompactionQueueData["phase"]): void {
+		if (
+			(this.#compactionFailures.length === 0 && !this.#observedCompactionQueue) ||
+			this._inputsDisposed ||
+			!this.isIdle ||
+			this.isSettling ||
+			this._settlementActionScope.getStore()?.active ||
+			this._promptPreflights.size > 0 ||
+			originalCompactionSessions.has(this) ||
+			originalAgentSignal.call(this.#originalAgent)
+		)
+			return;
+
+		// Publish only when no fitting request still relies on the session writer. A failed
+		// journal write can quarantine that writer; telemetry must not change the live outcome.
+		const failures = this.#compactionFailures.splice(0);
+		try {
+			this.#ordinaryOwner?.assertSessionStart(this);
+			const manager = this.sessionManager;
+			const sessionId = this.sessionId;
+			const branchIds = new Set(manager.getBranchIdentity().entries.map((entry) => entry.id));
+			let previous = this.#observedCompactionQueue;
+			if (previous && (previous.sessionId !== sessionId || !branchIds.has(previous.outcomeId))) previous = undefined;
+			this.#observedCompactionQueue = previous;
+			const outcomeIds: string[] = [];
+			for (const { sessionId: source, leafId, data } of failures) {
+				if (source !== sessionId || (leafId !== null && !branchIds.has(leafId))) continue;
+				outcomeIds.push(appendCompactionTelemetry.call(manager, COMPACTION_OUTCOME_TYPE, data));
+			}
+			const newOutcome = outcomeIds.length > 0;
+			const latest = outcomeIds.at(-1) ?? previous?.outcomeId;
+			if (latest === undefined) return;
+			if (!newOutcome) outcomeIds.push(latest);
+			const queued: CompactionQueueCounts = { steer: 0, followUp: 0 };
+			const occurrences = new Map<number, number>();
+			const now = Date.now();
+			let pendingSince: number | null = null;
+			for (const { id, mode } of this.#originalAgent.getQueuedMessageOccurrences()) {
+				const firstObserved = previous?.occurrences.get(id);
+				if (firstObserved === undefined && !newOutcome) continue;
+				const since = firstObserved ?? now;
+				queued[mode]++;
+				occurrences.set(id, since);
+				pendingSince = Math.min(pendingSince ?? since, since);
+			}
+			if (!newOutcome && previous?.occurrences.size === occurrences.size) return;
+			for (const outcomeId of outcomeIds) {
+				const observation: CompactionQueueData = { version: 1, outcomeId, phase, queued, pendingSince };
+				appendCompactionTelemetry.call(manager, COMPACTION_QUEUE_TYPE, observation);
+			}
+			this.#observedCompactionQueue =
+				pendingSince === null ? undefined : { outcomeId: latest, sessionId, occurrences };
+		} catch {
+			// Best effort: do not retry a write whose effect is unknown or replace the original outcome.
+			this.#observedCompactionQueue = undefined;
+		}
+	}
+
 	private _resolveIdleWaitIfIdle(): void {
+		this.#observeCompactionQueue("idle");
 		if (!this.isIdle || !this._resolveIdleWait) {
 			return;
 		}
@@ -4526,6 +4644,7 @@ export class AgentSession {
 			this._promptPreflights.delete(preflightToken);
 			this._runTriggeredBehindPreflight();
 			this._runInputQueuedBehindPreflight();
+			this.#observeCompactionQueue("idle");
 		}
 	}
 
@@ -5360,6 +5479,7 @@ export class AgentSession {
 			this._userMessageSubmissions.delete(message);
 		}
 		this.agent.clearAllQueues();
+		this.#observeCompactionQueue("clear");
 		this._emitQueueUpdate();
 		this._resolveIdleWaitIfIdle();
 		return { steering, followUp };
@@ -5986,6 +6106,8 @@ export class AgentSession {
 		const budget = createCompactionBudget(signal, timeouts);
 		let fromExtension = false;
 		let cancelledByExtension = false;
+		let recordFailure = false;
+		let failure: CompactionFailureDraft | undefined;
 		let originalStateCleared = false;
 		const clearManualState = () => {
 			if (attempt && originalStateCleared) return;
@@ -6003,6 +6125,7 @@ export class AgentSession {
 			const settings = this.settingsManager.getCompactionSettings(model);
 			let pathEntries: SessionEntry[];
 			let preparation: CompactionPreparation | undefined;
+			recordFailure = !attempt && this.sessionManager.isPersisted();
 			if (attempt) {
 				// Original compactions retain their tighter branch-identity fence and skip extension drafts.
 				pathEntries = this.sessionManager.getBranch();
@@ -6011,9 +6134,8 @@ export class AgentSession {
 				({ pathEntries, preparation } = await this._prepareCompaction("manual", settings, budget.signal));
 			}
 			if (!preparation) {
-				// Check why we can't compact
-				const lastEntry = pathEntries[pathEntries.length - 1];
-				if (lastEntry?.type === "compaction") {
+				recordFailure = false;
+				if (getCompactionTip(pathEntries)?.type === "compaction") {
 					throw new Error("Already compacted");
 				}
 				throw new Error("Nothing to compact (session too small)");
@@ -6090,6 +6212,8 @@ export class AgentSession {
 			if (attempt) await raceWithAbortSignal(attempt.settle(), budget.signal);
 			budget.signal.throwIfAborted();
 			attempt?.check();
+			// A checkpoint write or a post-append notification can fail without the summary having failed.
+			recordFailure = false;
 			let compactionId: string;
 			if (attempt) {
 				const ticket = attempt.beginAppend(
@@ -6216,6 +6340,7 @@ export class AgentSession {
 			const message = error instanceof Error ? error.message : String(error);
 			const aborted = cancelledByExtension || isCompactionCancelled(signal);
 			const errorMessage = aborted ? undefined : `Compaction failed: ${message}`;
+			if (recordFailure) failure = this.#captureCompactionFailure("manual", aborted);
 			await this._emitSessionCompactFailed(
 				{ reason: "manual", errorMessage, aborted, willRetry: false, fromExtension },
 				budget.signal,
@@ -6235,6 +6360,7 @@ export class AgentSession {
 			throw aborted ? new Error("Compaction cancelled", { cause: error }) : error;
 		} finally {
 			budget.clear();
+			if (failure) this.#compactionFailures.push(failure);
 			clearManualState();
 			if (this._completingCompaction === controller) this._completingCompaction = undefined;
 		}
@@ -6533,6 +6659,7 @@ export class AgentSession {
 		const signal = controller.signal;
 		const budget = createCompactionBudget(signal, settings);
 		let started = false;
+		let recordFailure = false;
 		let fromExtension = false;
 		let cancelledByExtension = false;
 
@@ -6541,6 +6668,7 @@ export class AgentSession {
 				return false;
 			}
 
+			recordFailure = this.sessionManager.isPersisted();
 			const { pathEntries, preparation, contextRepaired } = await this._prepareCompaction(
 				reason,
 				settings,
@@ -6550,6 +6678,7 @@ export class AgentSession {
 			);
 			if (!preparation) {
 				budget.signal.throwIfAborted();
+				recordFailure = false;
 				if (this._agentRunAbortRequested) return "aborted";
 				// A short history may need only a durable content repair, not a summary.
 				// Return to the existing overflow retry owner, which already spent its one attempt.
@@ -6634,6 +6763,7 @@ export class AgentSession {
 
 			budget.signal.throwIfAborted();
 
+			recordFailure = false;
 			const compactionId = this.sessionManager.appendCompaction(
 				summary,
 				firstKeptEntryId,
@@ -6688,6 +6818,7 @@ export class AgentSession {
 				: reason === "overflow"
 					? `Context overflow recovery failed: ${message}`
 					: `Auto-compaction failed: ${message}`;
+			if (recordFailure) this.#compactionFailures.push(this.#captureCompactionFailure(reason, aborted));
 			if (started || signal.aborted) {
 				await this._emitSessionCompactFailed(
 					{ reason, errorMessage, aborted, willRetry: false, fromExtension },
