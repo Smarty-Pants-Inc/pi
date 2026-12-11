@@ -87,6 +87,8 @@ import { generateBugReportSummary } from "./bug-report.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
 import {
 	assertContextFitsWindow,
+	COMPACTION_OUTCOME_TYPE,
+	COMPACTION_QUEUE_TYPE,
 	type CompactionPreparation,
 	type CompactionResult,
 	type CompactionSettings,
@@ -97,6 +99,7 @@ import {
 	estimateProjectedContextTokens,
 	estimateTokens,
 	generateBranchSummary,
+	getCompactionTip,
 	isCompactionTimeout,
 	prepareCompaction,
 	shouldCompact,
@@ -228,15 +231,6 @@ import {
 const appendOriginalCompaction = SessionManager.prototype.appendCompaction;
 const appendOriginalContextEdit = SessionManager.prototype.appendContextEdit;
 const appendCompactionTelemetry = SessionManager.prototype.appendCustomEntry;
-const COMPACTION_OUTCOME_TYPE = "pi.compaction-outcome";
-const COMPACTION_QUEUE_TYPE = "pi.compaction-queue";
-
-function isCompactionTelemetry(entry: SessionEntry): boolean {
-	return (
-		entry.type === "custom" &&
-		(entry.customType === COMPACTION_OUTCOME_TYPE || entry.customType === COMPACTION_QUEUE_TYPE)
-	);
-}
 const originalCompactionSessions = new WeakMap<
 	AgentSession,
 	{
@@ -1864,10 +1858,7 @@ export class AgentSession {
 		}
 		return {
 			pathEntries,
-			preparation: prepareCompaction(
-				pathEntries.filter((entry) => !isCompactionTelemetry(entry)),
-				settings,
-			),
+			preparation: prepareCompaction(pathEntries, settings),
 			contextRepaired: committedContextEdits,
 		};
 	}
@@ -6138,18 +6129,13 @@ export class AgentSession {
 			if (attempt) {
 				// Original compactions retain their tighter branch-identity fence and skip extension drafts.
 				pathEntries = this.sessionManager.getBranch();
-				preparation = prepareCompaction(
-					pathEntries.filter((entry) => !isCompactionTelemetry(entry)),
-					settings,
-				);
+				preparation = prepareCompaction(pathEntries, settings);
 			} else {
 				({ pathEntries, preparation } = await this._prepareCompaction("manual", settings, budget.signal));
 			}
 			if (!preparation) {
 				recordFailure = false;
-				// Check why we can't compact, apart from raw-only telemetry.
-				const lastEntry = pathEntries.findLast((entry) => !isCompactionTelemetry(entry));
-				if (lastEntry?.type === "compaction") {
+				if (getCompactionTip(pathEntries)?.type === "compaction") {
 					throw new Error("Already compacted");
 				}
 				throw new Error("Nothing to compact (session too small)");

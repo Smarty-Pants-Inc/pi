@@ -1017,16 +1017,30 @@ function findProjectedCutPoint(
 	};
 }
 
+export const COMPACTION_OUTCOME_TYPE = "pi.compaction-outcome";
+export const COMPACTION_QUEUE_TYPE = "pi.compaction-queue";
+
+function isCompactionTelemetry(entry: SessionEntry): boolean {
+	return (
+		entry.type === "custom" &&
+		(entry.customType === COMPACTION_OUTCOME_TYPE || entry.customType === COMPACTION_QUEUE_TYPE)
+	);
+}
+
+/** The branch tip for compaction, ignoring trailing compaction telemetry. */
+export function getCompactionTip(pathEntries: SessionEntry[]): SessionEntry | undefined {
+	return pathEntries.findLast((entry) => !isCompactionTelemetry(entry));
+}
+
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
 ): CompactionPreparation | undefined {
-	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
-		return undefined;
-	}
+	if (getCompactionTip(pathEntries)?.type === "compaction") return undefined;
 
+	// Project the intact parent chain; only cut selection ignores telemetry entries.
 	const projection = buildSessionProjection(pathEntries);
-	const projectedEntries = projection.entries;
+	const projectedEntries = projection.entries.filter(({ sourceEntry }) => !isCompactionTelemetry(sourceEntry));
 	const sourceEntries = projectedEntries.map((entry) => entry.sourceEntry);
 	// The newest compaction is projected first. Older compaction entries can still
 	// occur in its retained raw range, but their projected contribution is empty.
