@@ -94,13 +94,19 @@ async function captureSimplePayload(model: Model<Api>, options?: SimpleStreamOpt
 }
 
 describe("Responses output limits", () => {
-	it("omits a starved estimate but keeps an explicit budget on the same request", async () => {
-		// The safety margin alone fills this window, even for a short prompt.
-		const model = makeModel("openai-responses", undefined, { contextWindow: 4096, maxTokens: 2048 });
-		expect(await captureSimplePayload(model)).not.toHaveProperty("max_output_tokens");
-		expect(await captureSimplePayload(model, { maxTokens: 256 })).toHaveProperty("max_output_tokens", 256);
-		expect(await captureSimplePayload({ ...model, contextWindow: 8192 })).toHaveProperty("max_output_tokens", 2048);
-	});
+	it.each(["openai-responses", "azure-openai-responses"] as const)(
+		"omits a starved estimate but keeps an explicit budget for %s",
+		async (api) => {
+			// The safety margin alone fills this window, even for a short prompt.
+			const model = makeModel(api, undefined, { contextWindow: 4096, maxTokens: 2048 });
+			expect(await captureSimplePayload(model)).not.toHaveProperty("max_output_tokens");
+			expect(await captureSimplePayload(model, { maxTokens: 256 })).toHaveProperty("max_output_tokens", 256);
+			expect(await captureSimplePayload({ ...model, contextWindow: 8192 })).toHaveProperty(
+				"max_output_tokens",
+				2048,
+			);
+		},
+	);
 });
 
 describe("sampling params", () => {

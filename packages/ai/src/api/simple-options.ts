@@ -22,7 +22,7 @@ export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptCo
 }
 
 function resolveMaxTokens(model: Model<Api>, context: TranscriptContext, requested?: number): number | undefined {
-	if (model.api !== "openai-responses") {
+	if (model.api !== "openai-responses" && model.api !== "azure-openai-responses") {
 		return clampMaxTokensToContext(model, context, requested ?? model.maxTokens);
 	}
 	if (requested !== undefined) return requested;
