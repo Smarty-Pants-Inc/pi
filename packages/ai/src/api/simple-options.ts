@@ -21,6 +21,18 @@ export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptCo
 	return Math.min(maxTokens, Math.max(MIN_MAX_TOKENS, available));
 }
 
+function resolveMaxTokens(model: Model<Api>, context: TranscriptContext, requested?: number): number | undefined {
+	if (model.api !== "openai-responses") {
+		return clampMaxTokensToContext(model, context, requested ?? model.maxTokens);
+	}
+	if (requested !== undefined) return requested;
+
+	// Responses can count the actual input. If the estimate alone would leave too little
+	// room for an answer, omit the optional cap rather than force a tiny completion.
+	const limit = clampMaxTokensToContext(model, context, model.maxTokens);
+	return limit < model.maxTokens && limit < MIN_ANSWER_TOKENS ? undefined : limit;
+}
+
 export function resolveSamplingParams(
 	model: Model<Api>,
 	thinkingLevel: ModelThinkingLevel,
@@ -43,7 +55,7 @@ export function buildBaseOptions(
 	return {
 		temperature: options?.temperature,
 		samplingParams,
-		maxTokens: clampMaxTokensToContext(model, context, options?.maxTokens ?? model.maxTokens),
+		maxTokens: resolveMaxTokens(model, context, options?.maxTokens),
 		signal: options?.signal,
 		beforeProviderRequest: options?.beforeProviderRequest,
 		telemetryContext: options?.telemetryContext,
