@@ -82,6 +82,7 @@ value="${NODE_EXTRA_CA_CERTS-}"
 
 # The pi-env tests build their daemon with cargo, whose toolchains live under the real home.
 test_env+=("RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}")
+[[ -z "${RUSTUP_TOOLCHAIN:-}" ]] || test_env+=("RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN")
 
 # Preserve CI detection only for runner behavior and test reporting.
 for name in CI GITHUB_ACTIONS; do
