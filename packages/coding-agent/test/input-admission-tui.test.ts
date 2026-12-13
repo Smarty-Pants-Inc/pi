@@ -465,7 +465,11 @@ await new InteractiveMode(host).run();
 			expect(held.draft).toMatch(/^attached-original\n\n\[recovered image [^\]\r\n]+ image\/png\]$/);
 			const draftLine = `${signal}-unsent-line ${"draft body ".repeat(8)}\n`;
 			const paste = `\n${draftLine.repeat(24)}exact-unsent-tail`;
-			p.text(`\x1b[200~${paste}\x1b[201~`);
+			// Extended keys can drop LF in send-keys. Paste the bracketed fixture as raw bytes.
+			execFileSync("tmux", ["-S", socket, "load-buffer", "-b", p.name, "-"], {
+				input: `\x1b[200~${paste}\x1b[201~`,
+			});
+			tmux("paste-buffer", "-r", "-d", "-b", p.name, "-t", p.name);
 			await vi.waitFor(() => expect(editorFrame(p.frame("fenced-multiline-paste"))).toContain("[paste #"));
 			expect(existsSync(join(p.dir, "fence-shutdown"))).toBe(false);
 			process.kill(Number(readFileSync(join(p.dir, "pid"), "utf8")), signal);

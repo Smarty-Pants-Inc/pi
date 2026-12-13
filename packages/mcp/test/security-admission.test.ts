@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { McpClient, StdioTransport, StreamableHttpTransport } from "../src/index.ts";
+import { McpClient, PipeTransport, StdioTransport, StreamableHttpTransport } from "../src/index.ts";
 import {
 	exchangeAuthorizationCode,
 	refreshAuthorization,
@@ -9,11 +9,16 @@ import {
 import {
 	adaptOAuthProvider,
 	authorizeMcp,
+	completeMcpSignIn,
+	createMcpAuthProvider,
 	discoverAuthorizationServerMetadata,
 	discoverOAuthServerInfo,
 	discoverProtectedResourceMetadata,
+	listenForLoopbackSignIn,
 	McpOAuthProvider,
 	OAuthCallbackServer,
+	startMcpSignIn,
+	waitForLoopbackSignIn,
 } from "../src/oauth/index.ts";
 
 const poison = new Proxy(
@@ -30,9 +35,11 @@ const refused = "MCP_SECURITY_REVIEW_REQUIRED";
 it("refuses every public client, transport and provider constructor", () => {
 	for (const construct of [
 		() => new McpClient(poison as never),
+		() => new PipeTransport(poison as never),
 		() => new StdioTransport(poison as never),
 		() => new StreamableHttpTransport(poison as never),
 		() => new McpOAuthProvider(poison as never),
+		() => createMcpAuthProvider(poison as never),
 	]) {
 		expect(construct).toThrow(refused);
 	}
@@ -42,6 +49,10 @@ it("refuses every public client, transport and provider constructor", () => {
 it("refuses callback binding, discovery and OAuth flows before reading injected fetch or storage", async () => {
 	for (const run of [
 		() => OAuthCallbackServer.listen(poison),
+		() => listenForLoopbackSignIn(poison as never),
+		() => waitForLoopbackSignIn(poison as never),
+		() => startMcpSignIn(poison as never),
+		() => completeMcpSignIn(poison as never),
 		() => discoverProtectedResourceMetadata("https://example.invalid/mcp", poison),
 		() => discoverAuthorizationServerMetadata("https://example.invalid", poison),
 		() => discoverOAuthServerInfo("https://example.invalid/mcp", poison),

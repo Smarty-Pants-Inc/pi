@@ -3,7 +3,7 @@
  */
 
 import { Container, Loader, Spacer, Text, type TUI } from "@earendil-works/pi-tui";
-import { formatCappedOutputLogNotice } from "../../../core/messages.ts";
+import { bashTruncationNote } from "../../../core/messages.ts";
 import type { FullOutputTruncation } from "../../../core/tools/output-accumulator.ts";
 import {
 	DEFAULT_MAX_BYTES,
@@ -28,7 +28,7 @@ export class BashExecutionComponent extends Container {
 	private loader: Loader;
 	private truncationResult?: TruncationResult;
 	private fullOutputPath?: string;
-	private fullOutputTruncation?: FullOutputTruncation;
+	private fullOutputStatus?: FullOutputTruncation | string;
 	private expanded = false;
 	private contentContainer: Container;
 	/** `dim` marks `!!` commands, whose output is excluded from the model context. */
@@ -56,7 +56,7 @@ export class BashExecutionComponent extends Container {
 			ui,
 			(spinner) => theme.fg(this.colorKey, spinner),
 			(text) => theme.fg("muted", text),
-			`Running... (${keyText("tui.select.cancel")} to cancel)`, // Plain text for loader
+			`Running... (${keyText("app.interrupt")} to cancel)`, // Plain text for loader
 		);
 
 		// Bottom border
@@ -106,7 +106,7 @@ export class BashExecutionComponent extends Container {
 		cancelled: boolean,
 		truncationResult?: TruncationResult,
 		fullOutputPath?: string,
-		fullOutputTruncation?: FullOutputTruncation,
+		fullOutputStatus?: FullOutputTruncation | string,
 	): void {
 		this.exitCode = exitCode;
 		this.status = cancelled
@@ -116,7 +116,7 @@ export class BashExecutionComponent extends Container {
 				: "complete";
 		this.truncationResult = truncationResult;
 		this.fullOutputPath = fullOutputPath;
-		this.fullOutputTruncation = fullOutputTruncation;
+		this.fullOutputStatus = fullOutputStatus;
 
 		// Stop loader
 		this.loader.stop();
@@ -157,7 +157,7 @@ export class BashExecutionComponent extends Container {
 				const styledOutput = previewLogicalLines.map((line) => theme.fg("muted", line)).join("\n");
 				const styledInput = `\n${styledOutput}`;
 				let cachedWidth: number | undefined;
-				let cachedLines: string[] | undefined;
+				let cachedLines: readonly string[] | undefined;
 				this.contentContainer.addChild({
 					render: (width: number) => {
 						if (cachedLines === undefined || cachedWidth !== width) {
@@ -202,15 +202,13 @@ export class BashExecutionComponent extends Container {
 
 			// Add truncation warning (context truncation, not preview truncation)
 			const wasTruncated = this.truncationResult?.truncated || contextTruncation.truncated;
-			if (wasTruncated && this.fullOutputPath) {
-				statusParts.push(
-					theme.fg(
-						"warning",
-						this.fullOutputTruncation
-							? formatCappedOutputLogNotice(this.fullOutputPath, this.fullOutputTruncation)
-							: `Output truncated. Full output: ${this.fullOutputPath}`,
-					),
-				);
+			if (wasTruncated) {
+				const note = bashTruncationNote({
+					fullOutputPath: this.fullOutputPath,
+					fullOutputError: typeof this.fullOutputStatus === "string" ? this.fullOutputStatus : undefined,
+					fullOutputTruncation: typeof this.fullOutputStatus === "object" ? this.fullOutputStatus : undefined,
+				});
+				statusParts.push(theme.fg("warning", note));
 			}
 
 			if (statusParts.length > 0) {

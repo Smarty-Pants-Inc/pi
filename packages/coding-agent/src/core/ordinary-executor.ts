@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
-import { isJsonValue } from "@earendil-works/chord";
+import { isJsonValue } from "@earendil-works/chord/json";
 import type { createOrdinaryDefinitionPorts, OrdinarySenseScope } from "./ordinary-definitions.ts";
 import { assertOrdinaryOwner, type OrdinaryOwnerContext } from "./ordinary-owner-context.ts";
 import type { OrdinaryOwnerRecord } from "./ordinary-owner-policy.ts";

@@ -36,7 +36,7 @@ describe("read-only settings fallback", () => {
 		defaultProjectTrust: "never",
 		cacheWarming: "off",
 		hideThinkingBlock: true,
-		showCacheMissNotices: true,
+		notices: { cacheMisses: true, cacheWarming: true, compactionCosts: true, reasoningDrops: true },
 		externalEditor: "saved-editor --wait",
 		shellPath: "/saved/shell",
 		shellCommandPrefix: "saved-prefix",

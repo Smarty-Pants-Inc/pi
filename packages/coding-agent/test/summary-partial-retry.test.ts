@@ -7,8 +7,8 @@ import {
 	normalizeContext,
 	type RetryPolicy,
 	type TranscriptContext,
-	Type,
 } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 import { compact, completeSummarization } from "../src/core/compaction/compaction.ts";
 

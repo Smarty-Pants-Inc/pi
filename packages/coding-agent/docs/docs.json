@@ -48,6 +48,10 @@
               "path": "llama-cpp.md"
             },
             {
+              "title": "Run Local Models on NVIDIA RTX",
+              "path": "nvidia-rtx-llama-cpp.md"
+            },
+            {
               "title": "Configure Your Terminal",
               "path": "terminal-setup.md"
             },
@@ -149,6 +153,10 @@
           "path": "settings.md"
         },
         {
+          "title": "Models Configuration",
+          "path": "models-configuration.md"
+        },
+        {
           "title": "Environment Variables",
           "path": "environment-variables.md"
         },
@@ -159,6 +167,10 @@
         {
           "title": "Providers",
           "path": "providers.md"
+        },
+        {
+          "title": "Subscriptions",
+          "path": "subscriptions.md"
         },
         {
           "title": "Session File Format",

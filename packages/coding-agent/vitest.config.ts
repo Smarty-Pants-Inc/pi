@@ -8,6 +8,7 @@ export default mergeConfig(
 		test: {
 			globals: true,
 			environment: "node",
+			setupFiles: ["./test/package-cwd.ts"],
 			// Forge has two vCPUs; Vitest's default reserves one and serializes all files.
 			// Keep local worker selection unchanged and retain per-file isolation in CI.
 			maxWorkers: process.env.CI ? 2 : undefined,

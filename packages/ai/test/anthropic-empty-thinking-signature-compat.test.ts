@@ -18,7 +18,7 @@ class PayloadCaptured extends Error {
 
 function makeModel(allowEmptySignature?: boolean): Model<"anthropic-messages"> {
 	return {
-		id: "mimo-v2.5-pro",
+		id: "mimo-v2.6-pro",
 		name: "MiMo-V2.5-Pro",
 		api: "anthropic-messages",
 		provider: "xiaomi-token-plan-ams",
@@ -36,7 +36,7 @@ function makeContext(
 	thinkingSignature: string,
 	thinking = "internal reasoning",
 	provider = "xiaomi-token-plan-ams",
-	model = "mimo-v2.5-pro",
+	model = "mimo-v2.6-pro",
 ): Context {
 	const assistant: AssistantMessage = {
 		role: "assistant",
@@ -107,10 +107,9 @@ describe("Anthropic empty thinking signature compat", () => {
 	// Regression for #9323: Fireworks emits unsigned thinking that must survive replay.
 	it.each([
 		"accounts/fireworks/models/deepseek-v4p1-flash",
-		"accounts/fireworks/routers/deepseek-flash-latest",
 		"accounts/fireworks/models/qwen3p8-max",
 		"accounts/fireworks/models/qwen3p8-2p4t-a95b",
-		"accounts/fireworks/models/inkling",
+		"accounts/fireworks/models/ember-1",
 	] as const)("preserves unsigned thinking for Fireworks %s", async (modelId) => {
 		const model = getModel("fireworks", modelId);
 		expect(model.compat?.allowEmptySignature).toBe(true);
@@ -122,15 +121,5 @@ describe("Anthropic empty thinking signature compat", () => {
 			{ type: "thinking", thinking: "internal reasoning", signature: "" },
 			{ type: "text", text: "answer" },
 		]);
-	});
-
-	it.skipIf(!getModel("kimi-coding", "k3"))("allows empty signatures for Kimi Coding k3", async () => {
-		const modelId = "k3" as const;
-		const model = getModel("kimi-coding", modelId)!;
-		expect(model.compat?.allowEmptySignature).toBe(true);
-
-		const payload = await capturePayload(model, makeContext(" ", "internal reasoning", "kimi-coding", modelId));
-		const assistant = payload.messages?.find((message) => message.role === "assistant");
-		expect(assistant?.content).toEqual([{ type: "thinking", thinking: "internal reasoning", signature: "" }]);
 	});
 });

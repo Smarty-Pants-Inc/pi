@@ -2,12 +2,12 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { InMemoryCredentialStore, normalizeContext, Type } from "@earendil-works/pi-ai";
+import { InMemoryCredentialStore, normalizeContext } from "@earendil-works/pi-ai";
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import { AgentSessionRuntime, type CreateAgentSessionRuntimeFactory } from "../src/core/agent-session-runtime.ts";
-import type { AgentSessionServices } from "../src/core/agent-session-services.ts";
 import { CacheWarmer } from "../src/core/cache-warmer.ts";
 import type { ToolDefinition } from "../src/core/extensions/index.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
@@ -107,7 +107,14 @@ async function host(settings: Parameters<typeof SettingsManager.inMemory>[0] = {
 		session = created.session;
 		return {
 			...created,
-			services: { cwd: options.cwd, agentDir: options.agentDir } as AgentSessionServices,
+			services: {
+				cwd: options.cwd,
+				agentDir: options.agentDir,
+				modelRuntime,
+				settingsManager: session.settingsManager,
+				resourceLoader: session.resourceLoader,
+				diagnostics: [],
+			},
 			diagnostics: [],
 		};
 	};

@@ -44,7 +44,7 @@ jobs:
       timeout-minutes: 10
       run: |
         sudo apt-get update
-        sudo apt-get install -y ca-certificates curl git python3 python3-yaml build-essential pkg-config
+        sudo apt-get install -y ca-certificates curl git python3 python3-yaml build-essential pkg-config tmux
     - name: Checkout exact qualification source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -140,8 +140,9 @@ jobs:
           NPM_CONFIG_CACHE="$RUNNER_TEMP/pi-emergency/cache/npm" npm_config_jobs=1 GOMAXPROCS=2 NODE_OPTIONS=--max-old-space-size=4096 \
           STAGE_DIR="$RUNNER_TEMP/pi-emergency/stage" EVIDENCE_DIR="$RUNNER_TEMP/pi-emergency/evidence" \
           bash --noprofile --norc -euo pipefail 2>&1 <<'PI_JOB' | tee "$RUNNER_TEMP/pi-emergency/evidence/public-model-data.log"
-        # The model data is the committed snapshot (smarty-dev#1034): CI reads no models.dev.
-        # A catalog change arrives as a refresh PR; check:model-data verifies its manifest's sha256s.
+        # Hydrate once. The offline build and node-stage package the same verified data.
+        sha256sum nix/model-catalog{,-supplement}.json >> "$EVIDENCE_DIR/input-sha256.txt"
+        npm run hydrate:model-data
         npm --prefix packages/ai run check:model-data
         git diff --exit-code HEAD --
         cp -a packages/ai/src/providers/data "$EVIDENCE_DIR/model-data"
@@ -367,8 +368,9 @@ jobs:
           NPM_CONFIG_CACHE="$RUNNER_TEMP/pi-emergency/cache/npm" npm_config_jobs=1 GOMAXPROCS=2 NODE_OPTIONS=--max-old-space-size=4096 \
           STAGE_DIR="$RUNNER_TEMP/pi-emergency/stage" EVIDENCE_DIR="$RUNNER_TEMP/pi-emergency/evidence" \
           bash --noprofile --norc -euo pipefail 2>&1 <<'PI_JOB' | tee "$RUNNER_TEMP/pi-emergency/evidence/public-model-data.log"
-        # The model data is the committed snapshot (smarty-dev#1034): CI reads no models.dev.
-        # A catalog change arrives as a refresh PR; check:model-data verifies its manifest's sha256s.
+        # Hydrate once. The offline build and node-stage package the same verified data.
+        sha256sum nix/model-catalog{,-supplement}.json >> "$EVIDENCE_DIR/input-sha256.txt"
+        npm run hydrate:model-data
         npm --prefix packages/ai run check:model-data
         git diff --exit-code HEAD --
         cp -a packages/ai/src/providers/data "$EVIDENCE_DIR/model-data"

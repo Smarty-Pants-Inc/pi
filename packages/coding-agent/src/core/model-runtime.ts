@@ -28,6 +28,7 @@ import {
 	type DeferredFetchOptions,
 	type DeferredHandle,
 	getOAuthDiagnosticSecrets,
+	getOpenCodeSessionHeaders,
 	type ImageApi,
 	type ImageModel,
 	type ImagesContext,
@@ -78,6 +79,7 @@ import { fitRequestImages, RequestTooLargeError } from "@earendil-works/pi-ai/ut
 import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import { AuthStorage as DefaultAuthStorage, ReadOnlyAuthStorage } from "./auth-storage.ts";
+import { PI_GOOGLE_AI_ULTRA_CLIENT } from "./client-identity.ts";
 import { ModelConfig } from "./model-config.ts";
 import { ModelPolicyError, type ModelPolicyTarget } from "./model-policy.ts";
 import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
@@ -273,7 +275,10 @@ export class ModelRuntime implements Models {
 				? new FileModelsStore(options.modelsStorePath ?? join(dirname(modelsPath), "models-store.json"))
 				: new InMemoryCodingAgentModelsStore());
 		const builtinModelDataGeneratedAt = builtinProviderCatalog.getBuiltinModelDataGeneratedAt();
-		const providers = builtinProviderCatalog.builtinProviders().map((provider) => {
+		const providers = [
+			...builtinProviderCatalog.builtinProviders(),
+			builtinProviderCatalog.googleAiUltraProvider(PI_GOOGLE_AI_ULTRA_CLIENT),
+		].map((provider) => {
 			if (provider.id === "radius") return provider;
 			// OpenRouter narrows the catalog to the models, limits and prices of the user's key.
 			if (provider.id === "openrouter") {
@@ -793,6 +798,14 @@ export class ModelRuntime implements Models {
 		});
 	}
 
+	/**
+	 * Wait until credential writes already in progress finish, such as an OAuth refresh started by a
+	 * background catalog refresh. Call before the process exits so a rotated token is not lost.
+	 */
+	settleCredentialWrites(): Promise<void> {
+		return this.credentials.settled();
+	}
+
 	listCredentials(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
 		if (this.#ordinaryOwner) {
 			this.#ordinaryOwner.assertCredentialBinding();
@@ -806,7 +819,12 @@ export class ModelRuntime implements Models {
 		if (this.#ordinaryOwner)
 			return this.hasConfiguredAuth(providerId) ? { configured: true, source: "runtime" } : { configured: false };
 		if (this.credentials.hasRuntimeApiKey(providerId)) return { configured: true, source: "runtime" };
-		if (this.snapshot.storedProviders.has(providerId)) return { configured: true, source: "stored" };
+		// A stored credential owns the provider, so it is configured only when it resolves. A failing
+		// `!command` key leaves it unresolved, and requests fail with it (#12164). The source still says
+		// that a stored credential exists, so the UI can tell this apart from no credential at all.
+		if (this.snapshot.storedProviders.has(providerId)) {
+			return { configured: this.snapshot.configuredProviders.has(providerId), source: "stored" };
+		}
 		const configured = configuredRequestAuthStatus(
 			this.config.getProvider(providerId),
 			this.extensionProviders.get(providerId),
@@ -871,7 +889,15 @@ export class ModelRuntime implements Models {
 		const { transformHeaders, ...rawProviderOptions } = options ?? {};
 		const providerOptions = rawProviderOptions as Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>;
 		const apiKey = providerOptions.apiKey ?? resolution.auth.apiKey;
-		let headers = mergeHeaders(resolution.auth.headers, providerOptions.headers);
+		const requestModel: TModel = resolution.auth.baseUrl ? { ...model, baseUrl: resolution.auth.baseUrl } : model;
+		const sessionId =
+			"sessionId" in providerOptions && typeof providerOptions.sessionId === "string"
+				? providerOptions.sessionId
+				: undefined;
+		let headers = mergeHeaders(
+			mergeHeaders(getOpenCodeSessionHeaders(requestModel, sessionId), resolution.auth.headers),
+			providerOptions.headers,
+		);
 		const diagnosticSecrets = getOAuthDiagnosticSecrets(apiKey, headers ?? {}, [
 			...(resolution.diagnosticSecrets ?? []),
 			...(providerOptions.diagnosticSecrets ?? []),
@@ -891,7 +917,6 @@ export class ModelRuntime implements Models {
 			resolution.env || providerOptions.env
 				? { ...(resolution.env ?? {}), ...(providerOptions.env ?? {}) }
 				: undefined;
-		const requestModel: TModel = resolution.auth.baseUrl ? { ...model, baseUrl: resolution.auth.baseUrl } : model;
 		if (owner) {
 			owner.assertCredentialBinding();
 			owner.assertNativeTokenReservation();
@@ -1008,6 +1033,7 @@ export class ModelRuntime implements Models {
 					prepared.provider.stream(prepared.model, transcript, budgeted as ApiStreamOptions<TApi>),
 				);
 			},
+			undefined,
 			options?.signal,
 		);
 	}
@@ -1056,6 +1082,7 @@ export class ModelRuntime implements Models {
 						settingsManager,
 					);
 				},
+				undefined,
 				options?.signal,
 			);
 		}
@@ -1071,6 +1098,7 @@ export class ModelRuntime implements Models {
 					prepared.provider.streamSimple(prepared.model, transcript, budgeted as SimpleStreamOptions),
 				);
 			},
+			undefined,
 			options?.signal,
 		);
 	}
@@ -1102,6 +1130,7 @@ export class ModelRuntime implements Models {
 				}
 				return prepared.provider.fetchDeferred(prepared.model, handle, prepared.options as DeferredFetchOptions);
 			},
+			undefined,
 			options?.signal,
 		);
 	}

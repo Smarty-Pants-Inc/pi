@@ -80,8 +80,8 @@ describe("T-C3: universal pre-suppression recovery (smarty-dev#5822)", () => {
 		["context overflow", "This model's maximum context length is 8192 tokens", OVERFLOW],
 		["premature EOF", "stream ended before message_stop", PREMATURE],
 		["quota refusal", "429 insufficient_quota: check your plan and billing details", FINAL],
-		// Not overflow. Main's text rule does not outer-retry a bare Bedrock throttle; that behavior is unchanged.
-		["Bedrock throttle that says too many tokens", "Throttling error: Too many tokens, please wait", FINAL],
+		// Upstream retries a bare Bedrock throttle; "too many tokens" here is not a context overflow.
+		["Bedrock throttle that says too many tokens", "Throttling error: Too many tokens, please wait", RETRYABLE],
 		["Bedrock throttle with retry guidance", "Throttling error: Too many tokens. Try your request again.", RETRYABLE],
 	])("model-less stream classifies %s before publication", async (_name, errorMessage, decision) => {
 		const result = await published(message(errorMessage));

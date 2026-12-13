@@ -1,4 +1,4 @@
-import { isJsonValue } from "@earendil-works/chord";
+import { isJsonValue } from "@earendil-works/chord/json";
 import { type FileEntry, parseSessionEntries, type SessionEntry, type SessionHeader } from "./session-manager.ts";
 
 /** Only immutable reference facts are retained; never message payloads. */

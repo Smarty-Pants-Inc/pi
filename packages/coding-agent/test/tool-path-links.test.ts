@@ -8,6 +8,7 @@ import { ansiToHtml } from "../src/core/export-html/ansi-to-html.ts";
 import type { ToolRenderContext } from "../src/core/extensions/types.ts";
 import { fileLinkUrl } from "../src/core/tools/render-utils.ts";
 import { editRenderers, findRenderers, grepRenderers, readRenderers } from "../src/core/tools/renderers/index.ts";
+import { keyHint, keyText } from "../src/modes/interactive/components/keybinding-hints.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 import { toLocalOpenTarget } from "../src/utils/open-browser.ts";
 
@@ -30,6 +31,8 @@ function context(args: Record<string, unknown>, cwd: string, state: Record<strin
 		executionStarted: true,
 		durationMs: undefined,
 		outputPad: 0,
+		keyText,
+		keyHint,
 		argsComplete: true,
 		isPartial: false,
 		expanded: true,
@@ -160,7 +163,7 @@ describe("tool path links", () => {
 		expect(linkTargets(find)).toEqual([]);
 	});
 
-	test("HTML export drops OSC 8 hyperlinks and keeps the link text", () => {
+	test("HTML export drops local OSC 8 hyperlinks and keeps the link text", () => {
 		const grep = grepRenderers.renderResult!(
 			text("src/a.ts:2: two"),
 			options,
@@ -168,7 +171,9 @@ describe("tool path links", () => {
 			context({ pattern: "two" }, dir),
 		);
 		const html = ansiToHtml(grep.render(200).join("\n"));
-		expect(html).toContain("src/a.ts:2: two");
+		// The converter closes and reopens the color span at each link boundary.
+		expect(html.replace(/<\/?span\b[^>]*>/g, "").trim()).toBe("src/a.ts:2: two");
+		expect(html).not.toContain("<a ");
 		expect(html).not.toContain("]8;");
 		expect(html).not.toContain("\x1b");
 		expect(html).not.toContain(hostname());

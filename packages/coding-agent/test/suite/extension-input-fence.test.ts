@@ -789,6 +789,12 @@ describe("extension input fence (#15310)", () => {
 		const entered = gate();
 		const held = gate();
 		const ordinaryTexts = state === "busy" ? ["ordinary\n\u0000☃", "ordinary\n\u0000☃"] : [];
+		// Queued images are normalized at delivery. Use a real 1x1 PNG so no omission hint changes the text.
+		const image = {
+			type: "image" as const,
+			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+			mimeType: "image/png",
+		};
 		const scopedText = "ordinary scoped input after refused acquisition";
 		const errors: Array<{ event: string; error: string }> = [];
 		const starts: string[] = [];
@@ -806,7 +812,7 @@ describe("extension input fence (#15310)", () => {
 				const session = runtime.session;
 				const native = session as unknown as { _inputFence: object | undefined };
 				for (const text of ordinaryTexts) {
-					await session.followUp(text, [{ type: "image", data: "ordinary-image-bytes", mimeType: "image/png" }]);
+					await session.followUp(text, [image]);
 				}
 				const snapshot = (): LifecycleFenceSnapshot => ({
 					fence: native._inputFence,

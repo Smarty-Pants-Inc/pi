@@ -1,7 +1,6 @@
 import { constants } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
-import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { spawn } from "child_process";
 import { type Static, Type } from "typebox";
 import { waitForChildProcess } from "../../utils/child-process.ts";
@@ -9,6 +8,7 @@ import {
 	getShellConfig,
 	getShellEnv,
 	killProcessTree,
+	SHELL_COMMAND_ENV_VAR,
 	type ShellConfig,
 	trackDetachedChildPid,
 	untrackDetachedChildPid,
@@ -19,9 +19,10 @@ import {
 	FULL_OUTPUT_TAIL_BYTES,
 	type FullOutputTruncation,
 	OutputAccumulator,
+	type OutputSnapshot,
 } from "./output-accumulator.ts";
 import { BASH_UPDATE_THROTTLE_MS, createShellRenderers } from "./renderers/bash.ts";
-import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
+import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "./truncate.ts";
 
 const MAX_TIMEOUT_SECONDS = 300;
@@ -117,6 +118,20 @@ export interface BashOperations {
 
 type LocalShellSpawn = Omit<BashSpawnEvent, "type" | "toolCallId" | "backend">;
 
+/**
+ * Timeout of the local shell backend. Its message keeps the `timeout:<seconds>` form custom operations throw.
+ * `shellExit` is set when the shell itself exited before the deadline, so the tool was only still waiting
+ * because background processes kept writing to the inherited stdout/stderr pipes (#11613).
+ */
+class ShellTimeoutError extends Error {
+	readonly shellExit: { exitCode: number; afterSeconds: number } | undefined;
+
+	constructor(timeout: number | undefined, shellExit: { exitCode: number; afterSeconds: number } | undefined) {
+		super(`timeout:${timeout}`);
+		this.shellExit = shellExit;
+	}
+}
+
 /** Shared process execution used by the built-in shell tools. */
 export function createLocalShellOperations(
 	shellName: string,
@@ -141,9 +156,11 @@ export function createLocalShellOperations(
 				throw new Error("aborted");
 			}
 
-			const commandFromStdin = shellConfig.commandTransport === "stdin";
+			const transport = shellConfig.commandTransport ?? "argv";
+			const commandFromStdin = transport === "stdin";
 			const shellPath = shellConfig.shell;
-			const shellArgs = commandFromStdin ? [...shellConfig.args] : [...shellConfig.args, command];
+			const shellArgs = transport === "argv" ? [...shellConfig.args, command] : [...shellConfig.args];
+			if (transport === "env") effectiveEnv[SHELL_COMMAND_ENV_VAR] = command;
 			if (beforeSpawn) {
 				await beforeSpawn({ command, shellPath, shellArgs: [...shellArgs], cwd, env: { ...effectiveEnv } });
 			}
@@ -160,7 +177,13 @@ export function createLocalShellOperations(
 				child.stdin?.end(command);
 			}
 			if (child.pid) trackDetachedChildPid(child.pid);
+			const startedAt = performance.now();
+			let shellExitedAfterMs: number | undefined;
+			child.once("exit", () => {
+				shellExitedAfterMs = performance.now() - startedAt;
+			});
 			let timedOut = false;
+			let exitedBeforeDeadlineAfterMs: number | undefined;
 			let timeoutHandle: NodeJS.Timeout | undefined;
 			const onAbort = () => {
 				if (child.pid) killProcessTree(child.pid);
@@ -171,6 +194,9 @@ export function createLocalShellOperations(
 				if (timeoutMs !== undefined) {
 					timeoutHandle = setTimeout(() => {
 						timedOut = true;
+						exitedBeforeDeadlineAfterMs = shellExitedAfterMs;
+						// Also when the shell already exited: on Unix the group kill still reaches background
+						// processes holding the pipes. Windows cannot find them once the shell pid is gone.
 						if (child.pid) killProcessTree(child.pid);
 					}, timeoutMs);
 				}
@@ -188,13 +214,19 @@ export function createLocalShellOperations(
 				if (signal?.aborted) {
 					throw new Error("aborted");
 				}
-				if (timedOut) {
-					throw new Error(`timeout:${timeout}`);
-				}
 				// A signal-killed shell has no exit code. Use the standard shell convention so
 				// callers do not mistake the termination for a successful command.
 				const signalCode = child.signalCode;
-				return { exitCode: exitCode ?? (signalCode ? 128 + (osConstants.signals[signalCode] ?? 0) : 1) };
+				const resolvedExitCode = exitCode ?? (signalCode ? 128 + (osConstants.signals[signalCode] ?? 0) : 1);
+				if (timedOut) {
+					throw new ShellTimeoutError(
+						timeout,
+						exitedBeforeDeadlineAfterMs !== undefined
+							? { exitCode: resolvedExitCode, afterSeconds: Math.round(exitedBeforeDeadlineAfterMs / 100) / 10 }
+							: undefined,
+					);
+				}
+				return { exitCode: resolvedExitCode };
 			} finally {
 				if (child.pid) untrackDetachedChildPid(child.pid);
 				if (timeoutHandle) clearTimeout(timeoutHandle);
@@ -351,8 +383,7 @@ export function createShellToolDefinition(
 					content: [{ type: "text", text: snapshot.content || "" }],
 					details: {
 						truncation: snapshot.truncation.truncated ? snapshot.truncation : undefined,
-						fullOutputPath: snapshot.fullOutputPath,
-						...(snapshot.fullOutputTruncation ? { fullOutputTruncation: snapshot.fullOutputTruncation } : {}),
+						...outputFileDetails(snapshot),
 					},
 				});
 			};
@@ -400,26 +431,21 @@ export function createShellToolDefinition(
 				return output.snapshot();
 			};
 
-			const formatOutput = (snapshot: Awaited<ReturnType<typeof finishOutput>>, emptyText = "(no output)") => {
+			const formatOutput = (snapshot: OutputSnapshot, emptyText = "(no output)") => {
 				const truncation = snapshot.truncation;
 				let text = snapshot.content || emptyText;
-				const logNotice =
-					snapshot.fullOutputError !== undefined
-						? `Output log unavailable: ${snapshot.fullOutputError}`
-						: `Full output: ${snapshot.fullOutputPath}`;
 				let details: BashToolDetails | undefined;
 				if (truncation.truncated) {
-					details = {
-						truncation,
-						fullOutputPath: snapshot.fullOutputPath,
-						...(snapshot.fullOutputTruncation ? { fullOutputTruncation: snapshot.fullOutputTruncation } : {}),
-						...(snapshot.fullOutputError !== undefined ? { fullOutputError: snapshot.fullOutputError } : {}),
-					};
+					details = { truncation, ...outputFileDetails(snapshot) };
+					const logNotice =
+						snapshot.fullOutputError !== undefined
+							? `Could not save the full output: ${snapshot.fullOutputError}`
+							: `Full output: ${snapshot.fullOutputPath}`;
 					const startLine = truncation.totalLines - truncation.outputLines + 1;
 					const endLine = truncation.totalLines;
 					if (truncation.lastLinePartial) {
 						const lastLineSize = formatSize(output.getLastLineBytes());
-						text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${endLine} (line is ${lastLineSize}). ${logNotice}]`;
+						text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${startLine} (line is ${lastLineSize}). ${logNotice}]`;
 					} else if (truncation.truncatedBy === "lines") {
 						text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines}. ${logNotice}]`;
 					} else {
@@ -431,7 +457,7 @@ export function createShellToolDefinition(
 					}
 				} else if (snapshot.fullOutputError !== undefined) {
 					// Chunk-count storage limits can open a log before display truncation is needed.
-					text += `\n\n[${logNotice}]`;
+					text += `\n\n[Output log unavailable: ${snapshot.fullOutputError}]`;
 					details = { fullOutputError: snapshot.fullOutputError };
 				}
 				return { text, details };
@@ -466,7 +492,13 @@ export function createShellToolDefinition(
 					}
 					if (err instanceof Error && err.message.startsWith("timeout:")) {
 						const timeoutSecs = err.message.split(":")[1];
-						throw new Error(appendStatus(text, `Command timed out after ${timeoutSecs} seconds`));
+						let status = `Command timed out after ${timeoutSecs} seconds`;
+						if (err instanceof ShellTimeoutError && err.shellExit) {
+							// Both facts matter: the command's real result, and that its background processes
+							// were still writing output when the timeout hit (#11613).
+							status += `. The shell exited with code ${err.shellExit.exitCode} after ${err.shellExit.afterSeconds} seconds, but background processes it started kept writing output until the timeout.`;
+						}
+						throw new Error(appendStatus(text, status));
 					}
 					if (snapshot.fullOutputError !== undefined) {
 						throw appendErrorNotice(err, `[Output log unavailable: ${snapshot.fullOutputError}]`);
@@ -496,7 +528,9 @@ export function createShellToolDefinition(
 					...(fullOutput.truncated && snapshot.fullOutputPath
 						? { full_output_path: snapshot.fullOutputPath }
 						: {}),
-					...(snapshot.fullOutputError !== undefined ? { full_output_error: snapshot.fullOutputError } : {}),
+					...(fullOutput.truncated && snapshot.fullOutputError !== undefined
+						? { full_output_error: snapshot.fullOutputError }
+						: {}),
 					exit_code: exitCode,
 					wall_time_seconds: wallTimeSeconds,
 				};
@@ -534,6 +568,16 @@ export function appendErrorNotice(error: unknown, notice: string): unknown {
 	return new Error(`${message}\n\n${notice}`, { cause: error });
 }
 
+/** Report the current log result, including the amount omitted by the head/tail cap. */
+function outputFileDetails(snapshot: OutputSnapshot): BashToolDetails {
+	if (snapshot.fullOutputError !== undefined) return { fullOutputError: snapshot.fullOutputError };
+	if (!snapshot.fullOutputPath) return {};
+	return {
+		fullOutputPath: snapshot.fullOutputPath,
+		...(snapshot.fullOutputTruncation ? { fullOutputTruncation: snapshot.fullOutputTruncation } : {}),
+	};
+}
+
 const bashToolConfig: ShellToolConfig = {
 	name: "bash",
 	label: "bash",
@@ -551,7 +595,7 @@ export function createBashToolDefinition(
 	return createShellToolDefinition(cwd, bashToolConfig, options);
 }
 
-export function createBashTool(cwd: string, options?: BashToolOptions): AgentTool<typeof bashSchema> {
+export function createBashTool(cwd: string, options?: BashToolOptions): TypeBoxAgentTool<typeof bashSchema> {
 	const definition = createBashToolDefinition(cwd, options);
 	const tool = wrapToolDefinition(definition);
 	Object.assign(tool, {

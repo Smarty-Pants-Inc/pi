@@ -68,7 +68,7 @@ export function getOutputDirectory(): string {
 export async function writeOutputFile(prefix: string, extension: string, data: string | Uint8Array): Promise<string> {
 	const bytes = typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
 	if (ownedBytes + bytes > MAX_OUTPUT_DIRECTORY_BYTES) throw limitError();
-	const { path, stream } = createOutputFileStream(prefix, extension);
+	const { path, stream } = createOwnedStream(prefix, extension);
 	await new Promise<void>((resolve, reject) => {
 		// Rejects after the stream's own close handler, which removes the file of a failed stream.
 		stream.on("error", () => undefined);
@@ -79,12 +79,12 @@ export async function writeOutputFile(prefix: string, extension: string, data: s
 }
 
 /**
- * Open a new output file for streamed output. The file is created synchronously. Every chunk counts toward {@link MAX_OUTPUT_DIRECTORY_BYTES}; a
+ * Open a new output file synchronously. Every chunk counts toward {@link MAX_OUTPUT_DIRECTORY_BYTES}; a
  * chunk past it fails the stream with the limit error. A failed stream's file is removed and its
  * bytes are no longer counted. Other failures, such as an existing file at the path, arrive on the
  * stream like any open error.
  */
-export function createOutputFileStream(prefix: string, extension: string): { path: string; stream: WriteStream } {
+function createOwnedStream(prefix: string, extension: string): { path: string; stream: WriteStream } {
 	checkNamePart(prefix);
 	checkNamePart(extension);
 	const name = `${prefix}-${randomBytes(8).toString("hex")}${extension}`;
@@ -135,4 +135,62 @@ export function createOutputFileStream(prefix: string, extension: string): { pat
 		}
 	});
 	return { path, stream };
+}
+
+/** Where streamed output ended up: a complete file, or why it could not be saved. */
+export type OutputFileResult = { kind: "saved"; path: string } | { kind: "failed"; error: string };
+
+/**
+ * An output file written while output streams in. Open and write failures (full disk, quota, unwritable
+ * temp dir) never throw: they arrive later as stream events, and an unhandled one would crash the
+ * process. The first failure drops the file instead, and `close()` reports why.
+ */
+export interface OutputFileStream {
+	readonly path: string;
+	readonly stream: WriteStream;
+	/** `saved` while writing has not failed; the file is complete only once `close()` resolves. */
+	readonly result: OutputFileResult;
+	write(data: string | Uint8Array): void;
+	/** Flush and close the file. Never rejects. */
+	close(): Promise<OutputFileResult>;
+}
+
+/** Open a new output file for streamed output. */
+export function createOutputFileStream(prefix: string, extension: string): OutputFileStream {
+	const { path, stream } = createOwnedStream(prefix, extension);
+	let result: OutputFileResult = { kind: "saved", path };
+	stream.on("error", (cause) => {
+		if (result.kind === "failed") return;
+		// Redact the longest paths first without mutating the underlying stream's error.
+		const paths = new Set([path]);
+		for (const key of ["path", "dest"]) {
+			const value: unknown = Reflect.get(cause, key);
+			if (typeof value === "string" && value.length > 0) paths.add(value);
+		}
+		let error = cause.message;
+		for (const name of [...paths].sort((a, b) => b.length - a.length)) {
+			error = error.replaceAll(name, "[output log]");
+		}
+		result = { kind: "failed", error };
+	});
+	// `close`, not `finish`: closing the descriptor can still fail (delayed ENOSPC or EDQUOT on quota,
+	// NFS or FUSE file systems), and that error comes after `finish`. It always comes before `close`.
+	const closed = new Promise<void>((resolve) => stream.once("close", resolve));
+	return {
+		path,
+		stream,
+		get result() {
+			return result;
+		},
+		write(data) {
+			// Not after a failure, and not after `close()`: a write after `end()` would fail the file.
+			if (result.kind === "saved" && stream.writable) stream.write(data);
+		},
+		async close() {
+			// A stream destroyed by an error is already closing; `end()` would do nothing.
+			if (!stream.destroyed) stream.end();
+			await closed;
+			return result;
+		},
+	};
 }

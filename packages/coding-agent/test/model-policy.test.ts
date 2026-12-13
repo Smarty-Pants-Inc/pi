@@ -8,7 +8,7 @@ import { listModels } from "../src/cli/list-models.ts";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../src/core/agent-session-services.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { generateSummary } from "../src/core/compaction/compaction.ts";
-import { resolveCliModel, resolveModelScope } from "../src/core/model-resolver.ts";
+import { resolveCliModel, resolveModelScopeWithDiagnostics } from "../src/core/model-resolver.ts";
 import { ModelPolicyError, ModelRuntime } from "../src/core/model-runtime.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -118,7 +118,8 @@ describe("modelPolicy.allow", () => {
 		expect(await runtime.getAvailableOfType("chat")).toEqual([current]);
 		expect(await runtime.getAllAvailable()).toEqual([current]);
 		expect(runtime.getAvailableSnapshot()).toEqual([current]);
-		expect((await resolveModelScope(["*"], runtime)).map((entry) => entry.model)).toEqual([current]);
+		const { scopedModels } = await resolveModelScopeWithDiagnostics(["*"], runtime);
+		expect(scopedModels.map((entry) => entry.model)).toEqual([current]);
 		initTheme("dark");
 		const picker = new ModelSelectorComponent(
 			{ requestRender() {} } as TUI,

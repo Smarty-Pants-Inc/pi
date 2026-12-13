@@ -8,6 +8,7 @@ const OSC133_ZONE_END = "\x1b]133;B\x07";
 const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
 
 interface UserMessageComponentOptions {
+	messageId?: string;
 	renderer?: UserMessageRenderer;
 	timestamp?: number;
 	/** Native transcript separation; custom renderers own their spacing. */
@@ -23,23 +24,27 @@ export class UserMessageComponent extends Container {
 	private outputPad: number;
 	private markdownTransformers: readonly MarkdownTransformer[];
 	private options: UserMessageComponentOptions;
-	private timestamp: number;
+	private rendererTimestamp: number;
 	private customRendered = false;
+	private timestamp?: string;
+	private zoneLines?: { source: readonly string[]; lines: string[] };
 
 	constructor(
 		text: string,
 		markdownTheme: MarkdownTheme = getMarkdownTheme(),
 		outputPad = 1,
 		markdownTransformers: readonly MarkdownTransformer[] = [],
-		options: UserMessageComponentOptions = {},
+		messageIdOrOptions: string | UserMessageComponentOptions = {},
+		timestamp?: string,
 	) {
 		super();
 		this.text = text;
 		this.markdownTheme = markdownTheme;
 		this.outputPad = outputPad;
 		this.markdownTransformers = markdownTransformers;
-		this.options = options;
-		this.timestamp = options.timestamp ?? Date.now();
+		this.options = typeof messageIdOrOptions === "string" ? { messageId: messageIdOrOptions } : messageIdOrOptions;
+		this.rendererTimestamp = this.options.timestamp ?? Date.now();
+		this.timestamp = timestamp;
 		this.rebuild();
 	}
 
@@ -60,7 +65,7 @@ export class UserMessageComponent extends Container {
 			try {
 				const component = this.options.renderer(
 					this.text,
-					{ outputPad: this.outputPad, timestamp: this.timestamp },
+					{ outputPad: this.outputPad, timestamp: this.rendererTimestamp },
 					theme,
 				);
 				if (component) {
@@ -87,13 +92,19 @@ export class UserMessageComponent extends Container {
 				{
 					preserveOrderedListMarkers: true,
 					preserveBackslashEscapes: true,
-					transform: createMarkdownTransform("user", false, this.markdownTransformers),
+					transform: createMarkdownTransform(
+						"user",
+						() => false,
+						this.markdownTransformers,
+						this.options.messageId,
+						this.timestamp,
+					),
 				},
 			),
 		);
 	}
 
-	override render(width: number): string[] {
+	override render(width: number): readonly string[] {
 		let lines = super.render(width);
 		if (this.customRendered && lines.length === 0) {
 			// Empty custom output must not hide the user message or leave an orphan prompt zone.
@@ -104,18 +115,21 @@ export class UserMessageComponent extends Container {
 			return lines;
 		}
 
-		lines[0] = OSC133_ZONE_START + lines[0];
-		const last = lines.length - 1;
-		if (this.customRendered) {
-			// Close after all custom content, including when start and end share one row.
-			lines[last] += OSC133_ZONE_END + OSC133_ZONE_FINAL;
-		} else {
-			// Keep native closing markers before its bottom-padding row, byte for byte.
-			lines[last] = OSC133_ZONE_END + OSC133_ZONE_FINAL + lines[last];
+		// Container output is shared across frames; copy it once per change instead of mutating it.
+		if (this.zoneLines?.source !== lines) {
+			const zoned = [...lines];
+			zoned[0] = OSC133_ZONE_START + zoned[0];
+			const last = zoned.length - 1;
+			if (this.customRendered) {
+				// Close after all custom content, including when start and end share one row.
+				zoned[last] += OSC133_ZONE_END + OSC133_ZONE_FINAL;
+			} else {
+				// Keep native closing markers before the bottom-padding row.
+				zoned[last] = OSC133_ZONE_END + OSC133_ZONE_FINAL + zoned[last];
+				if (this.options.leadingSpacer) zoned.unshift("");
+			}
+			this.zoneLines = { source: lines, lines: zoned };
 		}
-		if (!this.customRendered && this.options.leadingSpacer) {
-			lines.unshift("");
-		}
-		return lines;
+		return this.zoneLines.lines;
 	}
 }

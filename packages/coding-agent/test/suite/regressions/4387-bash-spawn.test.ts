@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import * as childProcess from "child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -218,7 +219,7 @@ describe("bash_spawn final executor attestation", () => {
 	it("SDK-supplied built-in bash tools cannot lose the session's final gate", async () => {
 		const events: BashSpawnEvent[] = [];
 		const harness = await createHarness({
-			tools: [createBashTool(process.cwd(), { commandPrefix: ": sdk-prefix" })],
+			tools: [createBashTool(process.cwd(), { commandPrefix: ": sdk-prefix" }) as AgentTool],
 			extensionFactories: [
 				(pi) => {
 					pi.on("bash_spawn", (event) => {

@@ -84,6 +84,90 @@ describe("DefaultResourceLoader", () => {
 			]);
 		});
 
+		// #11088
+		it("should warn and keep loading when a configured package cannot be installed", async () => {
+			vi.stubEnv("PI_OFFLINE", "");
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: SettingsManager.inMemory({
+					packages: ["npm:broken-package"],
+					// Any non-zero exit stands in for an npm install that cannot reach the registry.
+					npmCommand: [process.execPath, "-e", "process.exit(1)"],
+				}),
+			});
+
+			await loader.reload();
+
+			const warnings = loader.getExtensions().warnings ?? [];
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0].path).toBe("npm:broken-package");
+			expect(warnings[0].warning).toMatch(/^failed to install \(.*failed with code 1\)\./);
+			expect(warnings[0].warning).toContain('Run "pi remove npm:broken-package" to remove it from settings.json.');
+		});
+
+		// #11088
+		it("should point temporary extension sources at the source instead of pi remove", async () => {
+			vi.stubEnv("PI_OFFLINE", "");
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				additionalExtensionPaths: ["npm:broken-package"],
+				settingsManager: SettingsManager.inMemory({
+					npmCommand: [process.execPath, "-e", "process.exit(1)"],
+				}),
+			});
+
+			await loader.reload();
+
+			const warnings = loader.getExtensions().warnings ?? [];
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0].path).toBe("npm:broken-package");
+			expect(warnings[0].warning).toContain("Check the source and try again.");
+			expect(warnings[0].warning).not.toContain("pi remove");
+		});
+
+		// #11088
+		it("should point project extension packages at pi remove --local", async () => {
+			vi.stubEnv("PI_OFFLINE", "");
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({ npmCommand: [process.execPath, "-e", "process.exit(1)"] }),
+			);
+			mkdirSync(join(cwd, ".pi"), { recursive: true });
+			writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ packages: ["npm:broken-package"] }));
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: SettingsManager.create(cwd, agentDir, { projectTrusted: true }),
+			});
+
+			await loader.reload();
+
+			const warnings = loader.getExtensions().warnings ?? [];
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0].warning).toContain('Run "pi remove npm:broken-package --local"');
+		});
+
+		// #11088
+		it("should warn once about a failing install when project trust is resolved", async () => {
+			vi.stubEnv("PI_OFFLINE", "");
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: SettingsManager.inMemory({
+					packages: ["npm:broken-package"],
+					npmCommand: [process.execPath, "-e", "process.exit(1)"],
+				}),
+			});
+
+			await loader.reload({ resolveProjectTrust: async () => false });
+
+			const warnings = loader.getExtensions().warnings ?? [];
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0].path).toBe("npm:broken-package");
+		});
+
 		it("should fail when an extension package manifest cannot be parsed", async () => {
 			const packageRoot = join(tempDir, "invalid-extension-package");
 			const extensionsDir = join(packageRoot, "extensions");
@@ -214,7 +298,7 @@ Project skill`,
 			);
 
 			const baseTheme = JSON.parse(
-				readFileSync(join(process.cwd(), "src", "modes", "interactive", "theme", "dark.json"), "utf-8"),
+				readFileSync(new URL("../src/modes/interactive/theme/dark.json", import.meta.url), "utf-8"),
 			) as { name: string; vars?: Record<string, string> };
 			baseTheme.name = "collision-theme";
 			const userThemePath = join(agentDir, "themes", "collision.json");
@@ -522,7 +606,7 @@ Project skill content`,
 			);
 			writeFileSync(join(promptsDir, "project.md"), "Project prompt");
 			const themeData = JSON.parse(
-				readFileSync(join(process.cwd(), "src", "modes", "interactive", "theme", "dark.json"), "utf-8"),
+				readFileSync(new URL("../src/modes/interactive/theme/dark.json", import.meta.url), "utf-8"),
 			) as { name: string };
 			themeData.name = "project-theme";
 			writeFileSync(join(themesDir, "project.json"), JSON.stringify(themeData, null, 2));
@@ -767,7 +851,7 @@ description: Package prompt
 Package prompt content`,
 			);
 			const baseTheme = JSON.parse(
-				readFileSync(join(process.cwd(), "src", "modes", "interactive", "theme", "dark.json"), "utf-8"),
+				readFileSync(new URL("../src/modes/interactive/theme/dark.json", import.meta.url), "utf-8"),
 			) as { name: string };
 			writeFileSync(
 				join(packageThemesDir, "package-theme.json"),
@@ -1215,6 +1299,56 @@ export default function(pi: ExtensionAPI) {
 			// PR #131: the project override cannot activate the dormant MCP factory.
 			expect(loader.getExtensions().extensions.map((extension) => extension.path)).toEqual(["<inline:plain>"]);
 			expect(loaded).toEqual(["plain"]);
+		});
+	});
+
+	describe("loadProjectContextFiles - same file through different paths", () => {
+		// https://github.com/earendil-works/pi/issues/12534
+		it("should load the global context once when the agent dir is a symlink to an ancestor", () => {
+			const sharedDir = join(tempDir, "shared");
+			const projectDir = join(sharedDir, "project");
+			const linkedAgentDir = join(tempDir, "linked-agent");
+			mkdirSync(projectDir, { recursive: true });
+			writeFileSync(join(sharedDir, "AGENTS.md"), "shared instructions");
+			symlinkSync(sharedDir, linkedAgentDir, "dir");
+
+			const files = loadProjectContextFiles({ cwd: projectDir, agentDir: linkedAgentDir });
+
+			expect(files.map((f) => f.path)).toEqual([join(linkedAgentDir, "AGENTS.md")]);
+		});
+
+		// https://github.com/earendil-works/pi/issues/8116
+		it("should load an ancestor context once when it symlinks to the global file", () => {
+			writeFileSync(join(agentDir, "AGENTS.md"), "global instructions");
+			symlinkSync(join(agentDir, "AGENTS.md"), join(cwd, "AGENTS.md"));
+
+			const files = loadProjectContextFiles({ cwd, agentDir });
+
+			expect(files.map((f) => f.path)).toEqual([join(agentDir, "AGENTS.md")]);
+		});
+
+		// https://github.com/earendil-works/pi/issues/13004
+		it.runIf(process.platform === "win32")(
+			"should load the global context once when the agent dir differs from disk only in casing",
+			() => {
+				const demoDir = join(tempDir, "Demo");
+				const projectDir = join(demoDir, "proj");
+				mkdirSync(projectDir, { recursive: true });
+				writeFileSync(join(demoDir, "AGENTS.md"), "demo instructions");
+
+				const files = loadProjectContextFiles({ cwd: projectDir, agentDir: join(tempDir, "demo") });
+
+				expect(files.map((f) => f.content)).toEqual(["demo instructions"]);
+			},
+		);
+
+		it("should keep distinct files with identical content", () => {
+			writeFileSync(join(agentDir, "AGENTS.md"), "same instructions");
+			writeFileSync(join(cwd, "AGENTS.md"), "same instructions");
+
+			const files = loadProjectContextFiles({ cwd, agentDir });
+
+			expect(files.map((f) => f.path)).toEqual([join(agentDir, "AGENTS.md"), join(cwd, "AGENTS.md")]);
 		});
 	});
 

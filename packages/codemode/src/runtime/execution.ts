@@ -14,14 +14,14 @@
  *    results go back through {@link VmChannel.post}. Replies produced before the launcher has
  *    returned its channel are queued and flushed when it arrives.
  * 3. The first terminal event wins: `done`, `crash`, a launcher failure, the deadline, or an abort.
- *    `finish()` aborts pending tool calls, stops the channel, and resolves the result once the
- *    channel reports it stopped. Later events are ignored.
+ *    `finish()` aborts pending tool calls, asks the channel to stop, and resolves the result once
+ *    that request completes. A worker or remote VM may exit later. Later events are ignored.
  *
  * The launcher, not this class, is responsible for actually stopping a running VM: a worker is
  * terminated, an in-thread VM is interrupted and disposed, and a remote VM is told to stop at its
  * next exchange.
  */
-import { toCodemodeIdentifier } from "../identifier.ts";
+import { pendingNamespaceOf, toCodemodeIdentifier } from "../names.ts";
 import type {
 	CodemodeCall,
 	CodemodeCallStatus,
@@ -79,7 +79,7 @@ export interface VmEvents {
 /** The host's handle on a running VM. */
 export interface VmChannel {
 	post(message: HostToWorkerMessage): void;
-	/** Stops the VM. Called once, after the execution has its result. */
+	/** Requests VM shutdown. Called once; may resolve before a worker or remote VM actually exits. */
 	stop(): Promise<void>;
 }
 
@@ -181,8 +181,13 @@ export interface ExecutionOptions {
 	code: string;
 	tools: readonly CodemodeDeclaredTool[];
 	globals: readonly CodemodeDeclaredGlobal[];
-	/** Run the script's calls; unused when `control` is set. */
-	executors: { tools: ReadonlyMap<string, CodemodeTool>; globals: ReadonlyMap<string, CodemodeTool> };
+	pendingNamespaces: readonly string[];
+	/** Run the script's calls (a pending namespace's through `pending`); unused when `control` is set. */
+	executors: {
+		tools: ReadonlyMap<string, CodemodeTool>;
+		globals: ReadonlyMap<string, CodemodeTool>;
+		pending?: CodemodeExecuteOptions["executePending"];
+	};
 	timeoutMs: number;
 	signal: AbortSignal | undefined;
 	memoryLimitBytes: number | undefined;
@@ -203,6 +208,7 @@ export class Execution {
 	/** Replies produced before the launcher returned the channel. */
 	private unsent: HostToWorkerMessage[] = [];
 	private readonly executors: ExecutionOptions["executors"];
+	private readonly pendingNamespaces: readonly string[];
 	private readonly control: Control | undefined;
 	/** Result numbers `deliver()` used. */
 	private readonly delivered = new Set<number>();
@@ -221,6 +227,7 @@ export class Execution {
 			this.resolveResult = resolve;
 		});
 		this.executors = options.executors;
+		this.pendingNamespaces = options.pendingNamespaces;
 		this.control = options.control;
 		this.signal = options.signal;
 		const limits = resolveCodemodeLimits(options.limits);
@@ -251,6 +258,7 @@ export class Execution {
 				description: tool.description ?? "",
 			})),
 			globals: options.globals.map((global) => ({ name: global.name, spread: global.spread === true })),
+			pendingNamespaces: [...options.pendingNamespaces],
 			memoryLimitBytes,
 			limits,
 			store: options.store,
@@ -423,9 +431,17 @@ export class Execution {
 		let reply: HostToWorkerMessage;
 		try {
 			const tool = (isTool ? this.executors.tools : this.executors.globals).get(name);
-			if (!tool) throw new Error(`Unknown ${isTool ? "tool" : "global"} "${name}"`);
+			// A tool the script started without, under a pending namespace: the host waits for it.
+			const late =
+				isTool && pendingNamespaceOf(name, this.pendingNamespaces) !== undefined
+					? this.executors.pending
+					: undefined;
 			const args: unknown = message.args === undefined ? undefined : JSON.parse(message.args);
-			const value = await tool.execute(args, { signal: pending.controller.signal });
+			const context = { signal: pending.controller.signal };
+			let value: unknown;
+			if (tool) value = await tool.execute(args, context);
+			else if (late) value = await late(name, args, context);
+			else throw new Error(`Unknown ${isTool ? "tool" : "global"} "${name}"`);
 			reply = { type: "result", id, ok: true, payload: value === undefined ? undefined : JSON.stringify(value) };
 			status = "ok";
 		} catch (error) {
@@ -549,7 +565,8 @@ export class CodemodeSandboxBase {
 			code,
 			tools: [...tools.values()],
 			globals: [...this.globalsByName.values()],
-			executors: { tools, globals: this.globalsByName },
+			pendingNamespaces: options.pendingNamespaces ?? [],
+			executors: { tools, globals: this.globalsByName, pending: options.executePending },
 			timeoutMs: options.timeoutMs ?? this.timeoutMs,
 			signal: options.signal,
 			memoryLimitBytes: this.memoryLimitBytes,
@@ -591,6 +608,7 @@ export class CodemodeSandboxBase {
 			code,
 			tools,
 			globals,
+			pendingNamespaces: options.pendingNamespaces ?? [],
 			executors: { tools: new Map(), globals: new Map() },
 			timeoutMs: options.timeoutMs ?? Number.POSITIVE_INFINITY,
 			signal: options.signal,

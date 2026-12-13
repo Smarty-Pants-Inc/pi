@@ -61,11 +61,11 @@ export type CodemodeErrorKind =
 	/** The script threw or failed to parse. `name` and `stack` come from the script's error. */
 	| "script"
 	/**
-	 * The overall deadline expired, or a VM on the calling thread used up its interrupt budget. The VM
-	 * was stopped.
+	 * The overall deadline expired, or a VM on the calling thread used up its interrupt budget.
+	 * The execution ended and the VM was asked to stop; a worker or remote VM may still be computing.
 	 */
 	| "timeout"
-	/** The caller's signal fired or the sandbox was closed. The VM was stopped. */
+	/** The caller's signal fired or the sandbox was closed. The execution ended and the VM was asked to stop. */
 	| "aborted"
 	/**
 	 * The VM or its transport failed outside the script's control (for example a wasm trap, a missing
@@ -152,6 +152,20 @@ export interface CodemodeSandboxOptions extends CodemodeSandboxBaseOptions {
 	 * specifier of an embedded build entrypoint; other hosts usually use a URL.
 	 */
 	workerUrl?: string | URL;
+	/**
+	 * Synchronously reserves capacity immediately before creating each worker, after loading wasm.
+	 * Throw to deny admission without starting a worker. Return a release callback, called once if
+	 * worker construction fails or when the worker actually exits, not when the result settles.
+	 * The release callback must not throw. Reservations can be shared across sandbox instances.
+	 */
+	acquireWorker?(): () => void;
+	/**
+	 * Called once for each worker started by execute() or start(). `exited` resolves when that worker
+	 * actually exits, which may be after the result and close() settle: on Bun a non-interruptible
+	 * built-in can delay termination. Use it to keep the worker counted against host concurrency
+	 * limits until it exits. A thrown callback error fails the execution and requests worker termination.
+	 */
+	onWorkerStarted?(exited: Promise<void>): void;
 }
 
 /** A call the script made in a {@link CodemodeSandboxBase.start} run, answered with `CodemodeRun.deliver()`. */
@@ -202,6 +216,8 @@ export interface CodemodeRunOptions {
 	seed: number;
 	tools?: CodemodeDeclaredTool[];
 	globals?: CodemodeDeclaredGlobal[];
+	/** Namespaces whose tools may arrive while the script runs, as {@link CodemodeExecuteOptions.pendingNamespaces}; their calls go to `onCall`. */
+	pendingNamespaces?: readonly string[];
 	store?: Readonly<Record<string, unknown>>;
 	signal?: AbortSignal;
 	/** Deadline of this run in ms. Defaults to `limits.maxTimeoutMs`; larger values, including Infinity, are clamped. */
@@ -222,7 +238,7 @@ export interface CodemodeRun {
 	readonly result: Promise<CodemodeResult>;
 	/**
 	 * Whether the run has its outcome: the script ended, timed out, or failed, or the run was aborted. Set when that is
-	 * decided, before `result` settles (which waits for the VM to stop); calls can no longer be answered.
+	 * decided, before `result` settles; calls can no longer be answered. It does not mean the VM has exited.
 	 */
 	readonly finished: boolean;
 	/**
@@ -236,6 +252,20 @@ export interface CodemodeRun {
 
 export interface CodemodeExecuteOptions {
 	signal?: AbortSignal;
+	/**
+	 * Namespaces whose tools may arrive while the script runs, such as those of an MCP server that is still connecting.
+	 * A member under one that the script's tools lack (`tools.mcp__docs__search`, `tools.mcp__docs.search`,
+	 * `tools.mcp.docs.search` or `tools.MCP.Docs.Search` for `mcp__docs`; the namespace's segments compared as
+	 * {@link comparableName}s) calls `executePending` with the namespace's name and the rest as written
+	 * (`mcp__docs__search`, `mcp__docs__Search`) instead of throwing that it does not exist. Under nested pending
+	 * namespaces the longest wins ({@link pendingNamespaceOf}).
+	 */
+	pendingNamespaces?: readonly string[];
+	/**
+	 * Runs a call to a pending namespace's tool: the host waits for the namespace's tools if need be, then runs the tool
+	 * the name names among them ({@link findToolNamed}), or fails the call. Without it, such calls fail as unknown tools.
+	 */
+	executePending?(name: string, args: unknown, context: CodemodeToolContext): Promise<unknown>;
 	/** Overrides the sandbox default for this execution. */
 	timeoutMs?: number;
 	/**

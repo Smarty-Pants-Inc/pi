@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-schedule="${1:-per-change}"
-case "$schedule" in
-	per-change|nightly) ;;
-	*) printf 'Unknown test schedule: %s\n' "$schedule" >&2; exit 2 ;;
+schedule=per-change
+case "${1:-}" in
+	per-change|nightly) schedule="$1"; shift ;;
 esac
 
 # Isolate user resources, credentials, temporary files, and tool configuration.
@@ -76,6 +75,14 @@ for name in SystemRoot SYSTEMROOT WINDIR COMSPEC PATHEXT; do
 	[[ -z "$value" ]] || test_env+=("$name=$value")
 done
 
+# Trust extra certificates of proxies that inspect HTTPS (corporate proxies, sandboxes).
+# Network tests fail with self-signed certificate errors without it.
+value="${NODE_EXTRA_CA_CERTS-}"
+[[ -z "$value" ]] || test_env+=("NODE_EXTRA_CA_CERTS=$value")
+
+# The pi-env tests build their daemon with cargo, whose toolchains live under the real home.
+test_env+=("RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}")
+
 # Preserve CI detection only for runner behavior and test reporting.
 for name in CI GITHUB_ACTIONS; do
 	value="${!name-}"
@@ -86,7 +93,8 @@ echo "Running $schedule tests without API keys in isolated home: $test_root/home
 if [[ "$schedule" == nightly ]]; then
 	# The nightly export-heap file opts in to its two bounded child-process checks.
 	test_env+=("PI_HEAVY_TESTS=1")
-	env -i "${test_env[@]}" node .github/ci/test-schedule.mjs nightly
+	[[ $# -gt 0 ]] || set -- node .github/ci/test-schedule.mjs nightly
 else
-	env -i "${test_env[@]}" npm test
+	[[ $# -gt 0 ]] || set -- npm test
 fi
+env -i "${test_env[@]}" "$@"

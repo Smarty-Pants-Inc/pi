@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildOpenRouterCatalog, type OpenRouterModelListItem } from "../scripts/openrouter-catalog.ts";
+import { buildOpenRouterCatalog, type OpenRouterModelListItem } from "../catalog/sources/openrouter.ts";
 import { getModel } from "../src/compat.ts";
 import { calculateCost } from "../src/models.ts";
 import type { Usage } from "../src/types.ts";
@@ -32,6 +32,7 @@ describe("OpenRouter pricing", () => {
 			cacheRead: 0,
 			cacheWrite: 0,
 			total: 0,
+			totalFromProvider: false,
 		});
 	});
 

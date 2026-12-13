@@ -6,7 +6,7 @@ import * as childProcess from "child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../../../src/config.ts";
 import type { BashSpawnEvent } from "../../../src/index.ts";
-import { getPowerShellConfig, getShellConfig } from "../../../src/utils/shell.ts";
+import { getPowerShellConfig, getShellConfig, SHELL_COMMAND_ENV_VAR } from "../../../src/utils/shell.ts";
 import { createHarness, getMessageText, type Harness } from "../harness.ts";
 
 vi.mock("child_process", { spy: true });
@@ -158,7 +158,11 @@ describe("bash_spawn shell discovery runs nothing before admission", () => {
 			try {
 				expect(() => getShellConfig()).toThrow("No bash shell found");
 				process.env.PATH = bin;
-				expect(getShellConfig()).toEqual({ shell: join(bin, "bash.exe"), args: ["-c"] });
+				expect(getShellConfig()).toEqual({
+					shell: join(bin, "bash.exe"),
+					args: ["-c", expect.stringContaining(SHELL_COMMAND_ENV_VAR)],
+					commandTransport: "env",
+				});
 				expect(getPowerShellConfig().shell).toBe(join(bin, "powershell.exe"));
 			} finally {
 				if (savedProgramFiles[0] !== undefined) process.env.ProgramFiles = savedProgramFiles[0];

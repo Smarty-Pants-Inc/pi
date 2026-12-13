@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,7 +73,11 @@ describe("RemoteExecutionEnv", () => {
 
 	it("reports the remote system in Node's names", async () => {
 		const { connection } = environment();
-		expect(nodePlatform(await connection.info())).toEqual({ platform: process.platform, arch: process.arch });
+		const { platform, arch } = nodePlatform(await connection.info());
+		expect(platform).toBe(process.platform);
+		// CI runs the darwin-x64 release daemon on arm64 macOS through Rosetta, so it reports x64 to arm64 Node.
+		const rosetta = process.platform === "darwin" && process.arch === "arm64" && arch === "x64";
+		if (!rosetta) expect(arch).toBe(process.arch);
 		expect(nodePlatform({ os: "windows", arch: "aarch64" })).toEqual({ platform: "win32", arch: "arm64" });
 		expect(nodePlatform({ os: "macos", arch: "x86_64" })).toEqual({ platform: "darwin", arch: "x64" });
 	});
@@ -85,6 +90,37 @@ describe("RemoteExecutionEnv", () => {
 		const old = new RemoteExecutionEnv({ connection, id: "pi-env:old", cwd: env.cwd });
 		const listed = await old.listFiles(".", undefined, context);
 		expect(listed.ok ? "ok" : listed.error.code).toBe("not_supported");
+	});
+
+	it("reports flushDir as not supported by daemons released before it, and flushes a directory with a newer one", async () => {
+		const { env } = environment();
+		expect((await env.connection.info()).features).toContain("fsyncdir");
+		expect(await env.flushDir(".", context)).toEqual({ ok: true, value: undefined });
+		const connection = new Connection({ command: [process.execPath, join(import.meta.dirname, "old-daemon.ts")] });
+		connections.push(connection);
+		const old = new RemoteExecutionEnv({ connection, id: "pi-env:old", cwd: env.cwd });
+		const flushed = await old.flushDir(".", context);
+		expect(flushed.ok ? "ok" : flushed.error.code).toBe("not_supported");
+	});
+
+	it("answers flushDir with a FileError, never a rejection, when aborted or when the daemon cannot start", async () => {
+		const { env } = environment();
+		// The feature check runs inside the error handling, so a failure while asking is a FileError too.
+		const aborted = await env.flushDir(".", withAbortSignal(AbortSignal.abort(), context));
+		expect(aborted.ok ? "ok" : aborted.error.code).toBe("aborted");
+		const connection = new Connection({ command: [join(tmpdir(), "no-such-pi-env-daemon")] });
+		connections.push(connection);
+		const missing = new RemoteExecutionEnv({ connection, id: "pi-env:missing", cwd: env.cwd });
+		const failed = await missing.flushDir(".", context);
+		expect(failed.ok).toBe(false);
+	});
+
+	it.skipIf(process.platform === "win32")("refuses a FIFO in flushDir at once instead of blocking on it", async () => {
+		const { env } = environment();
+		execFileSync("mkfifo", [join(env.cwd, "pipe")]);
+		// Opening the path before checking its kind would block on a FIFO.
+		const flushed = await env.flushDir("pipe", context);
+		expect(flushed.ok ? "ok" : flushed.error.code).toBe("not_directory");
 	});
 
 	it("cancels a listing in the daemon", async () => {
@@ -102,7 +138,8 @@ describe("RemoteExecutionEnv", () => {
 		expect([listed.entries.length, listed.truncated]).toEqual([10_100, false]);
 		const bounded = getOrThrow(await env.listFiles(".", { maxEntries: 5000 }, context));
 		expect([bounded.entries.length, bounded.truncated]).toEqual([5000, true]);
-	});
+		// Creating 10,000 files takes several seconds on Windows CI.
+	}, 30_000);
 
 	it("times out a command that produces no output", async () => {
 		const { env } = environment();
@@ -110,6 +147,45 @@ describe("RemoteExecutionEnv", () => {
 		const result = await env.exec(["sleep", "5"], { timeout: 0.3 }, context);
 		expect(result.ok ? "ok" : result.error.code).toBe("timeout");
 		expect(Date.now() - started).toBeLessThan(3000);
+	});
+
+	// #12704: Git Bash cuts quoted arguments after about 8 KB and splits unquoted ones at newlines.
+	it("runs shell commands in full that Git Bash would cut or split as an argument", async () => {
+		const { env } = environment();
+		let output = "";
+		const onOutput = (text: string) => {
+			output += text;
+		};
+		const long = `printf 'START\\n'; # ${"a ".repeat(10_000)}\ntrue\nprintf '%s\\n' "\${PI_BASH_COMMAND-unset}" DONE`;
+		expect(getOrThrow(await env.exec(long, { onOutput }, context)).exitCode).toBe(0);
+		expect(output).toBe("START\nunset\nDONE\n");
+		// Split at the newline, `bash -c true` would run with `$0` set to `false` and exit 0.
+		expect(getOrThrow(await env.exec("true\nfalse", undefined, context)).exitCode).toBe(1);
+	});
+
+	// The daemon used to die on Connection.close()'s SIGTERM before killing its commands.
+	it.skipIf(process.platform === "win32")("kills running commands when the connection closes", async () => {
+		const { env, connection } = environment();
+		const pid = Promise.withResolvers<number>();
+		const running = env.exec(
+			["sh", "-c", "echo $$; exec sleep 30"],
+			{ onOutput: (text: string) => pid.resolve(Number.parseInt(text, 10)) },
+			context,
+		);
+		const command = await pid.promise;
+		connection.close();
+		await running;
+		const alive = () => {
+			try {
+				process.kill(command, 0);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		const deadline = Date.now() + 5000;
+		while (alive() && Date.now() < deadline) await new Promise((done) => setTimeout(done, 50));
+		expect(alive()).toBe(false);
 	});
 
 	it("fails requests on handles of a lost connection instead of reaching the new daemon", async () => {

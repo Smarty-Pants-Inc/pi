@@ -42,6 +42,7 @@ function run(
 		code: JSON.stringify(messages),
 		tools,
 		globals: [],
+		pendingNamespaces: [],
 		executors: { tools: new Map(tools.map((tool) => [tool.name, tool])), globals: new Map() },
 		timeoutMs: options.timeoutMs ?? 10_000,
 		signal: undefined,

@@ -14,6 +14,7 @@ import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "..
 import { promptReceived } from "../core/received-input.ts";
 import { raceWithAbortSignal } from "../utils/abort.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
+import { writeDiagnosticsToStderr } from "./diagnostics-stderr.ts";
 import { toJsonEvent } from "./json-event.ts";
 import { writeRetryNotice } from "./retry-notice.ts";
 import type { RpcInputRejectedEvent } from "./rpc/rpc-types.ts";
@@ -67,6 +68,8 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
+	// Only a repeated signal forces exit while the shared terminal disposal is in progress.
+	let signalCount = 0;
 	const outputCancellation = new AbortController();
 	let disposalCompletion: Promise<void> | undefined;
 	const signalCleanupHandlers: Array<() => void> = [];
@@ -153,16 +156,16 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	);
 
 	const registerSignalHandlers = (): void => {
-		const signals: NodeJS.Signals[] = ["SIGTERM"];
-		if (process.platform !== "win32") {
-			signals.push("SIGHUP");
-		}
+		const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
 
 		for (const signal of signals) {
+			const exitCode = signal === "SIGHUP" ? 129 : 143;
 			const handler = () => {
+				signalCount++;
 				killTrackedDetachedChildren();
+				if (signalCount > 1) process.exit(exitCode);
 				void disposeRuntime().finally(() => {
-					process.exit(signal === "SIGHUP" ? 129 : 143);
+					process.exit(exitCode);
 				});
 			};
 			process.on(signal, handler);
@@ -174,6 +177,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 
 	runtimeHost.setRebindSession(async () => {
 		await rebindSession();
+		writeDiagnosticsToStderr(runtimeHost.takeUnreportedDiagnostics());
 	});
 
 	const rebindSession = async (): Promise<void> => {
@@ -181,6 +185,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		if (requestGuard) session.modelRuntime.providerRequestGuard = requestGuard;
 		settledOutcome = undefined;
 		compactionError = undefined;
+		// Subscribe before binding so events emitted by session_start handlers reach JSON output.
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {

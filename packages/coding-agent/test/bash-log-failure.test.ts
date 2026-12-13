@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import type { TUI } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { executeBashWithOperations } from "../src/core/bash-executor.ts";
+import { bashExecutionToText } from "../src/core/messages.ts";
 import { type BashOperations, type BashToolDetails, createBashToolDefinition } from "../src/core/tools/bash.ts";
 import type * as outputAccumulator from "../src/core/tools/output-accumulator.ts";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
@@ -153,10 +154,14 @@ describe("bash log failure preserves the command result", () => {
 								onChunk: (text) => chunks.push(text),
 							});
 							expect(result.exitCode).toBe(exitCode);
-							expect(chunks.join("")).toContain(`Output log unavailable: ${errorText}`);
+							expect(chunks.join("")).toBe(`${"before\n".repeat(30000)}after log failure\n`);
 							expect(result.cancelled).toBe(false);
-							expect(result.output).toContain("after log failure\n");
-							expect(result.output).toContain(`Output log unavailable: ${errorText}`);
+							expect(result.truncated).toBe(true);
+							expect(result.output).toMatch(/after log failure\n?$/);
+							expect(result.output).not.toContain(errorText);
+							expect(
+								bashExecutionToText({ role: "bashExecution", command: "fake", timestamp: 0, ...result }),
+							).toContain(`Could not save the full output: ${errorText}`);
 							expect(result.fullOutputError).toBe(errorText);
 							expect(result.fullOutputPath).toBeUndefined();
 							expect(result.fullOutputTruncation).toBeUndefined();
@@ -170,7 +175,7 @@ describe("bash log failure preserves the command result", () => {
 								text: expect.stringContaining("after log failure\n"),
 							});
 							expect(result.content[0]).toMatchObject({
-								text: expect.stringContaining(`Output log unavailable: ${errorText}`),
+								text: expect.stringContaining(`Could not save the full output: ${errorText}`),
 							});
 							expect(result.structuredContent).toMatchObject({
 								exit_code: exitCode,
@@ -220,14 +225,18 @@ describe("bash log failure preserves the command result", () => {
 							exitCode: undefined,
 							fullOutputError: "final log write failed",
 						});
-						expect(result).toHaveProperty("output", expect.stringContaining("last output\n"));
+						expect(result).toHaveProperty("output", expect.stringMatching(/last output\n?$/));
 					} else {
 						const error = await run.then(
 							() => undefined,
 							(caught: unknown) => caught,
 						);
 						expect(error).toBeInstanceOf(Error);
-						expect((error as Error).message).toContain("Output log unavailable: final log write failed");
+						const notice =
+							kind === "tool" && (message === "aborted" || message === "timeout:2")
+								? "Could not save the full output"
+								: "Output log unavailable";
+						expect((error as Error).message).toContain(`${notice}: final log write failed`);
 						if (kind === "tool" && message === "aborted") {
 							expect((error as Error).message).toContain("last output\n");
 							expect((error as Error).message).toContain("Command aborted");
