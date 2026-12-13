@@ -1,6 +1,10 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig, mergeConfig } from "vitest/config";
+import { createTestTraceRoot } from "../../scripts/coding-agent-test-traces.ts";
 import baseConfig, { workspaceSourcePaths } from "../../vitest.base.ts";
+
+// Scope the run directory to this project, including when the root Vitest pool runs other packages.
+const temp = createTestTraceRoot("pi-test-");
 
 export default mergeConfig(
 	baseConfig,
@@ -14,7 +18,7 @@ export default mergeConfig(
 			maxWorkers: process.env.CI && process.cwd() === import.meta.dirname ? 2 : undefined,
 			testTimeout: 30000,
 			// Tests run offline by default; opt in with allowNetwork() from test/test-network-env.ts.
-			env: { PI_OFFLINE: "1" },
+			env: { PI_OFFLINE: "1", TMPDIR: temp, TMP: temp, TEMP: temp },
 			unstubEnvs: true,
 			reporters: process.env.GITHUB_ACTIONS ? ["dot", "github-actions"] : ["dot"],
 			silent: "passed-only",

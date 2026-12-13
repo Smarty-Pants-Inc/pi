@@ -7,11 +7,12 @@ case "${1:-}" in
 esac
 
 # Isolate user resources, credentials, temporary files, and tool configuration.
+scripts_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/scripts" && pwd -P)"
 temp_parent="${TMPDIR:-/tmp}"
 temp_parent="${temp_parent%/}"
 test_root="$(mktemp -d "$temp_parent/pi-test.XXXXXX")"
 git_askpass="$(type -P false)"
-readonly temp_parent test_root git_askpass
+readonly scripts_dir temp_parent test_root git_askpass
 
 mkdir -p "$test_root/home/.config" "$test_root/tmp" "$test_root/cache/npm"
 # Mark the generated root so cleanup can verify ownership before deleting it.
@@ -25,7 +26,11 @@ cleanup() {
 	case "$test_root" in
 		"$temp_parent"/pi-test.*)
 			if [[ -d "$test_root" && ! -L "$test_root" && -f "$test_root/.pi-test-owned" ]]; then
-				rm -rf -- "$test_root"
+				# A worker may have kept a session here or died mid-write. Never fall back to rm on error.
+				if ! env -i "${test_env[@]}" node -e 'require(process.argv[1]).cleanupTestTree(process.argv[2])' \
+					"$scripts_dir/coding-agent-test-traces.ts" "$test_root"; then
+					[[ $status -ne 0 ]] || status=1
+				fi
 			else
 				printf "Refusing to remove unverified test directory: %s\n" "$test_root" >&2
 				[[ $status -ne 0 ]] || status=1
@@ -68,6 +73,8 @@ test_env=(
 	"PI_NO_LOCAL_LLM=1"
 	"AWS_EC2_METADATA_DISABLED=true"
 )
+
+[[ -z "${PI_TEST_TRACE_DIR:-}" ]] || test_env+=("PI_TEST_TRACE_DIR=$PI_TEST_TRACE_DIR")
 
 # Native Windows needs these inherited values to launch child processes.
 for name in SystemRoot SYSTEMROOT WINDIR COMSPEC PATHEXT; do

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { cleanupTestTree, createTestTraceRoot } from "./coding-agent-test-traces.ts";
 import { getPublicWorkspacePackages } from "./release-packages.mjs";
 
 const codingAgentName = "@earendil-works/pi-coding-agent";
@@ -84,12 +84,16 @@ export function smokeTestCodingAgentConsumer(directory, runtime = process.execPa
 	for (const path of ["dist/client", "dist/experimental", "dist/cli/experimental", "dist/bundle/client.js", "dist/bundle/coordinator.js"]) {
 		if (existsSync(join(packageDir, path))) throw new Error(`Published package contains development-only code: ${path}`);
 	}
-	const home = mkdtempSync(join(directory, "smoke-home-"));
+	// Callers also clean up their install directories. Keep the profile outside that lifetime.
+	const home = createTestTraceRoot("pi-consumer-home-");
 	const entry = join(directory, "smoke-sdk.mjs");
 	const env = {
 		PATH: process.env.PATH,
 		HOME: home,
 		USERPROFILE: home,
+		TMPDIR: home,
+		TMP: home,
+		TEMP: home,
 		APPDATA: home,
 		LOCALAPPDATA: home,
 		XDG_CONFIG_HOME: home,
@@ -171,20 +175,20 @@ writeFileSync(${JSON.stringify(join(home, "ordinary-consumer-proof.json"))}, JSO
 		writeFileSync(proofPath, readFileSync(join(home, "ordinary-consumer-proof.json")));
 	} finally {
 		rmSync(entry, { force: true });
-		rmSync(home, { recursive: true, force: true });
+		cleanupTestTree(home);
 	}
 	console.log(`Coding-agent SDK and CLI consumer smoke tests passed (${runtime}).`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	if (process.argv.length !== 2) throw new Error("Usage: node scripts/coding-agent-consumer.mjs");
-	const root = mkdtempSync(join(tmpdir(), "pi-package-consumer-"));
+	const root = createTestTraceRoot("pi-package-consumer-");
 	try {
 		const tarballs = packReleasePackages(getPublicWorkspacePackages(), join(root, "tarballs"));
 		const directory = join(root, "consumer");
 		installCodingAgentConsumer(directory, tarballs);
 		smokeTestCodingAgentConsumer(directory);
 	} finally {
-		rmSync(root, { recursive: true, force: true });
+		cleanupTestTree(root);
 	}
 }
