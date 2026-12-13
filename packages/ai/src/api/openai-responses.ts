@@ -367,6 +367,13 @@ function buildParams(
 		store: false,
 	};
 
+	if (
+		model.inputLimits?.maxInputTokens !== undefined &&
+		options?.maxTokens !== undefined &&
+		options.maxTokens < OPENAI_RESPONSES_MIN_OUTPUT_TOKENS
+	) {
+		throw new Error(`Responses requires at least ${OPENAI_RESPONSES_MIN_OUTPUT_TOKENS} output tokens.`);
+	}
 	if (options?.maxTokens && compat.supportsMaxOutputTokens && !omitUnsupportedFields) {
 		params.max_output_tokens = Math.max(options.maxTokens, OPENAI_RESPONSES_MIN_OUTPUT_TOKENS);
 	}

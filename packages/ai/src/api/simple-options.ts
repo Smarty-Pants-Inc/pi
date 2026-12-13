@@ -26,6 +26,20 @@ const MIN_MAX_TOKENS = 1;
 export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptContext, maxTokens: number): number {
 	if (model.contextWindow <= 0) return Math.max(MIN_MAX_TOKENS, maxTokens);
 	const input = estimateContextTokens(context).tokens;
+	// A host-enforced Responses input budget already reserves the output window.
+	// Keep the caller's ceiling before the proportional margin loses that information.
+	const inputLimit = model.inputLimits?.maxInputTokens;
+	if (
+		model.api === "openai-responses" &&
+		inputLimit !== undefined &&
+		Number.isSafeInteger(inputLimit) &&
+		inputLimit > 0 &&
+		model.maxTokens > 0 &&
+		inputLimit <= model.contextWindow - model.maxTokens &&
+		input <= inputLimit
+	) {
+		return Math.min(maxTokens, model.maxTokens, model.contextWindow - input);
+	}
 	const margin = Math.max(CONTEXT_SAFETY_TOKENS, Math.ceil(input * CONTEXT_SAFETY_RATIO));
 	let room = model.contextWindow - input - margin;
 	if (room < MIN_OUTPUT_WITH_RATIO_MARGIN) {

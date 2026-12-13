@@ -455,6 +455,11 @@
     "ModelInputLimits": {
       "type": "object",
       "properties": {
+        "maxInputTokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Responses input budget enforced by the host. Must leave room for the model's full output."
+        },
         "maxRequestBytes": {
           "type": "integer",
           "minimum": 1,

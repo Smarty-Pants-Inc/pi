@@ -103,6 +103,12 @@ export const ModelImageInputLimitsSchema = object({
 });
 
 export const ModelInputLimitsSchema = object({
+	maxInputTokens: opt(
+		int({
+			minimum: 1,
+			description: "Responses input budget enforced by the host. Must leave room for the model's full output.",
+		}),
+	),
 	maxRequestBytes: opt(int({ minimum: 1, description: "Maximum serialized provider request size in bytes." })),
 	images: opt(ModelImageInputLimitsSchema),
 });
