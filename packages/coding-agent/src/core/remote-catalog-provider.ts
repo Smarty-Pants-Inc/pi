@@ -58,6 +58,9 @@ function sanitizeCatalogModel(provider: Provider, model: CatalogEntry): AnyModel
 	const type = catalogModelType(model);
 	if (!type || typeof model.id !== "string") return undefined;
 	const localModels = provider.getAllModels?.() ?? provider.getModels();
+	// The local API by type and id also migrates pre-1.8 OpenRouter chat image models from
+	// openrouter-images to openrouter-chat-images. Inferring the API from the other models
+	// in a key's saved list would misroute a current list containing only POST /images models.
 	const baseline = localModels.find((candidate) => getModelType(candidate) === type && candidate.id === model.id);
 	const fallback = baseline ?? localModels.find((candidate) => getModelType(candidate) === type);
 	if (!fallback) return undefined;
@@ -141,6 +144,13 @@ function remoteModels(entry: ModelsStoreEntry | undefined, localGeneratedAt: num
 	return entry && isNewer(entry.lastModified, localGeneratedAt) ? entry.models : [];
 }
 
+/**
+ * Request one provider's catalog from pi.dev. The User-Agent carries this pi's version, and pi.dev
+ * serves the newest catalog published for a minimum version at or below it (see
+ * `scripts/model-catalog-minimum-version.mjs` and `selectModelCatalog()` in
+ * `scripts/model-catalog-protocol.ts`). So a client receives catalogs published after its release,
+ * and those catalogs must work with this client's code.
+ */
 function requestCatalog(
 	providerId: string,
 	catalogBaseUrl: string,
@@ -185,6 +195,8 @@ export function withRemoteCatalog(
 				dynamicModels.filter((model) => isModelType(model, "chat")),
 			),
 		getAllModels: () => mergeModels(provider.getAllModels?.() ?? provider.getModels(), dynamicModels),
+		// pi.dev serves the catalog, so a stale provider login must not block or fail its refresh.
+		refreshModelsAuth: "configured",
 		refreshModels: async (context) => {
 			// Fork default: use the pinned local baseline, including when a remote cache exists.
 			// Gate here so interactive/RPC startup and explicit runtime refreshes share the policy,

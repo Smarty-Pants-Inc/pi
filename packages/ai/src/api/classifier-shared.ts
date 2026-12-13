@@ -1,6 +1,7 @@
 import { calculateCost } from "../models.ts";
-import type { ClassifierApi, ClassifierModel, ClassifierOptions, ProviderHeaders, Usage } from "../types.ts";
+import type { ClassifierApi, ClassifierModel, ClassifierOptions, Usage } from "../types.ts";
 import { providerHeadersToRecord } from "../utils/headers.ts";
+import { getIdentityHeaders } from "../utils/identity.ts";
 import { providerResponse } from "../utils/provider-observation.ts";
 import { retryProviderRequest } from "../utils/provider-retry.ts";
 
@@ -83,20 +84,6 @@ export function requiredNumber(label: string, value: unknown, field: string): nu
 	return value;
 }
 
-function requestHeaders(
-	model: ClassifierModel<ClassifierApi>,
-	apiKey: string,
-	optionsHeaders?: ProviderHeaders,
-): Record<string, string> {
-	return (
-		providerHeadersToRecord(
-			{ authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-			model.headers,
-			optionsHeaders,
-		) ?? {}
-	);
-}
-
 /**
  * Posts one JSON classifier request with bearer auth, `onPayload`/`onResponse` hooks, a fresh
  * timeout per attempt (60 seconds by default, including body reads), and provider retries. Bodies
@@ -117,7 +104,7 @@ export async function postClassifierRequest(
 	const transformed = await options.onPayload?.(payload, model);
 	if (transformed !== undefined) payload = transformed;
 	const requestFetch = options.fetch ?? globalThis.fetch;
-	const { response, json } = await retryProviderRequest(
+	return retryProviderRequest(
 		async () => {
 			const controller = new AbortController();
 			const timeoutMs = options.timeoutMs ?? DEFAULT_CLASSIFIER_TIMEOUT_MS;
@@ -126,13 +113,20 @@ export async function postClassifierRequest(
 			try {
 				const next = await requestFetch(url, {
 					method: "POST",
-					headers: requestHeaders(model, apiKey, options.headers),
+					headers:
+						providerHeadersToRecord(
+							getIdentityHeaders(model, options.identity),
+							{ authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+							model.headers,
+							options.headers,
+						) ?? {},
 					body: JSON.stringify(payload),
 					signal,
 				});
+				await options.onResponse?.(providerResponse(next.status));
 				const text = await readClassifierBody(label, next, signal);
 				if (!next.ok) throw httpError(label, next, text);
-				return { response: next, json: JSON.parse(text) as unknown };
+				return JSON.parse(text) as unknown;
 			} catch (error) {
 				const timedOut = controller.signal.aborted && !options.signal?.aborted;
 				controller.abort(error);
@@ -150,8 +144,6 @@ export async function postClassifierRequest(
 			noRetryStatuses,
 		},
 	);
-	await options.onResponse?.(providerResponse(response.status));
-	return json;
 }
 
 function tokenCount(value: unknown): number {
@@ -161,17 +153,22 @@ function tokenCount(value: unknown): number {
 /**
  * Usage from a `{ input_tokens, output_tokens }` object, priced from the model catalog like chat
  * usage. A missing or malformed usage object leaves the result without usage instead of failing it.
+ * `input_tokens_details.cached_tokens` and `cache_write_tokens` are included in `input_tokens`, as
+ * in the Responses API, so they are split out of `input`.
  */
 export function parseClassifierUsage(value: unknown, model: ClassifierModel<ClassifierApi>): Usage | undefined {
 	if (!isRecord(value) || (value.input_tokens === undefined && value.output_tokens === undefined)) return undefined;
-	const input = tokenCount(value.input_tokens);
+	const totalInput = tokenCount(value.input_tokens);
 	const output = tokenCount(value.output_tokens);
+	const details = isRecord(value.input_tokens_details) ? value.input_tokens_details : undefined;
+	const cacheRead = Math.min(tokenCount(details?.cached_tokens), totalInput);
+	const cacheWrite = Math.min(tokenCount(details?.cache_write_tokens), totalInput - cacheRead);
 	const usage: Usage = {
-		input,
+		input: totalInput - cacheRead - cacheWrite,
 		output,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: input + output,
+		cacheRead,
+		cacheWrite,
+		totalTokens: totalInput + output,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 	calculateCost(model, usage);

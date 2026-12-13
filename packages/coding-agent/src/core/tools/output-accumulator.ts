@@ -1,7 +1,5 @@
-import type { WriteStream } from "node:fs";
 import { open } from "node:fs/promises";
-import { finished } from "node:stream/promises";
-import { createOutputFileStream } from "../../utils/output-files.ts";
+import { createOutputFileStream, type OutputFileResult, type OutputFileStream } from "../../utils/output-files.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type TruncationResult, truncateTail } from "./truncate.ts";
 
 // ponytail: match Fabric's 8 MiB shell log cap; preserve a useful head and tail, not an unbounded file.
@@ -32,6 +30,8 @@ export interface FullOutputTruncation {
 export interface OutputSnapshot {
 	content: string;
 	truncation: TruncationResult;
+	/** While streaming, `saved` means no write has failed yet. */
+	fullOutputFile?: OutputFileResult;
 	fullOutputPath?: string;
 	/** Raw bytes produced by the command. */
 	totalRawBytes: number;
@@ -130,10 +130,14 @@ export class OutputAccumulator {
 	private hasOpenLine = false;
 	private finished = false;
 
-	private tempFilePath: string | undefined;
-	private tempFileStream: WriteStream | undefined;
-	private tempFileCompletion: Promise<void> | undefined;
-	private fullOutputError: string | undefined;
+	private tempFile: OutputFileStream | undefined;
+	private logFailure: OutputFileResult | undefined;
+	private closing: Promise<OutputFileResult> | undefined;
+
+	private get fullOutputFile(): OutputFileResult | undefined {
+		return this.logFailure ?? this.tempFile?.result;
+	}
+
 	/** Raw bytes routed to the log so far (head written plus tail candidates). */
 	private logRoutedBytes = 0;
 	private logHead: Buffer | undefined;
@@ -158,13 +162,15 @@ export class OutputAccumulator {
 		this.totalRawBytes += data.length;
 		this.appendDecodedText(this.decoder.decode(data, { stream: true }));
 
-		if (this.fullOutputError !== undefined) {
+		if (this.fullOutputFile?.kind === "failed") {
 			// The log failed; only the decoded display tail is kept.
+			this.logHead = undefined;
+			this.logTail = undefined;
 			return;
 		}
-		if (this.tempFilePath || this.shouldUseTempFile()) {
+		if (this.tempFile || this.shouldUseTempFile()) {
 			this.ensureTempFile();
-			if (this.fullOutputError === undefined) this.routeToLog(data);
+			if (this.fullOutputFile?.kind === "saved") this.routeToLog(data);
 		} else if (data.length > 0) {
 			// Copy so a small view cannot pin a larger input buffer.
 			this.rawChunks.push(Buffer.from(data));
@@ -183,7 +189,7 @@ export class OutputAccumulator {
 	}
 
 	snapshot(options: { persistIfTruncated?: boolean } = {}): OutputSnapshot {
-		const tailTruncation = truncateTail(this.getSnapshotText(), {
+		const tailTruncation = truncateTail(this.getRetainedText(), {
 			maxLines: this.maxLines,
 			maxBytes: this.maxBytes,
 		});
@@ -206,15 +212,16 @@ export class OutputAccumulator {
 		}
 
 		const fullOutputTruncation = this.getFullOutputTruncation();
-		const fullOutputError = this.fullOutputError;
+		const fullOutputFile = this.fullOutputFile;
 		return {
 			content: truncation.content,
 			truncation,
-			fullOutputPath: fullOutputError === undefined ? this.tempFilePath : undefined,
+			fullOutputFile,
+			fullOutputPath: fullOutputFile?.kind === "saved" ? fullOutputFile.path : undefined,
 			totalRawBytes: this.totalRawBytes,
 			fullOutputTruncated: fullOutputTruncation !== undefined,
 			...(fullOutputTruncation ? { fullOutputTruncation } : {}),
-			...(fullOutputError !== undefined ? { fullOutputError } : {}),
+			...(fullOutputFile?.kind === "failed" ? { fullOutputError: fullOutputFile.error } : {}),
 		};
 	}
 
@@ -223,15 +230,15 @@ export class OutputAccumulator {
 	 * snapshot's `fullOutputError`.
 	 */
 	async closeTempFile(): Promise<void> {
-		if (!this.tempFileStream) {
+		const stream = this.tempFile;
+		if (!stream) return;
+		if (this.closing) {
+			await this.closing;
 			return;
 		}
 
-		const stream = this.tempFileStream;
-		this.tempFileStream = undefined;
-
 		const truncation = this.getFullOutputTruncation();
-		if (this.fullOutputError === undefined && !stream.destroyed) {
+		if (stream.result.kind === "saved") {
 			if (this.logHead) stream.write(this.logHead.subarray(0, this.logRoutedBytes));
 			if (truncation) {
 				const marker =
@@ -249,9 +256,8 @@ export class OutputAccumulator {
 		this.logHead = undefined;
 		this.logTail = undefined;
 		this.logTailBytes = 0;
-		stream.end();
-		// The completion handler records a failure; it never rejects.
-		await this.tempFileCompletion;
+		this.closing = stream.close();
+		await this.closing;
 	}
 
 	/**
@@ -264,17 +270,16 @@ export class OutputAccumulator {
 	 * that tail omits decoded bytes.
 	 */
 	async readFullOutput(maxBytes: number): Promise<FullOutput> {
-		if (this.fullOutputError !== undefined) {
-			return this.readDisplayTail(maxBytes);
-		}
-		if (!this.tempFilePath) {
+		const file = this.fullOutputFile;
+		if (!file) {
 			return { content: new TextDecoder().decode(Buffer.concat(this.rawChunks)), truncated: false };
 		}
+		if (file.kind === "failed") return this.readRetainedOutput(maxBytes);
 		try {
-			return await this.readLog(this.tempFilePath, maxBytes);
+			return await this.readLog(file.path, maxBytes);
 		} catch (error) {
-			this.recordLogFailure(error);
-			return this.readDisplayTail(maxBytes);
+			this.logFailure = { kind: "failed", error: this.describeLogFailure(error, file.path) };
+			return this.readRetainedOutput(maxBytes);
 		}
 	}
 
@@ -316,39 +321,12 @@ export class OutputAccumulator {
 	}
 
 	/**
-	 * Fallback when the log failed: the last `maxBytes` of the decoded display tail. Truncated only
-	 * when decoded bytes are omitted; the log failure alone does not lose bytes from the result.
-	 */
-	private readDisplayTail(maxBytes: number): FullOutput {
-		const bytes = Buffer.from(this.tailText, "utf-8");
-		let start = Math.max(0, bytes.length - Math.max(0, maxBytes));
-		if (start > 0) start += leadingContinuationBytes(bytes.subarray(start));
-		const text = bytes.subarray(start).toString("utf-8");
-		const omitted = this.totalDecodedBytes - (bytes.length - start);
-		const content = omitted > 0 ? `[... ${omitted} bytes omitted ...]\n\n${text}` : text;
-		return { content, truncated: omitted > 0 };
-	}
-
-	/** Record the first log failure and release the log's buffers; later output is not logged. */
-	private recordLogFailure(error: unknown): void {
-		if (this.fullOutputError !== undefined) return;
-		this.fullOutputError = this.describeLogFailure(error);
-		this.rawChunks = [];
-		this.logHead = undefined;
-		this.logTail = undefined;
-		this.logTailBytes = 0;
-		this.logTailNext = 0;
-		const stream = this.tempFileStream;
-		if (stream && !stream.destroyed) stream.destroy();
-	}
-
-	/**
 	 * The failure message with every known log pathname replaced by `[output log]`. Builds a new
 	 * string; the error object, its message, path and code are left unchanged.
 	 */
-	private describeLogFailure(error: unknown): string {
+	private describeLogFailure(error: unknown, filePath?: string): string {
 		const paths = new Set<string>();
-		if (this.tempFilePath) paths.add(this.tempFilePath);
+		if (filePath) paths.add(filePath);
 		if (error instanceof Error) {
 			// Native fs errors name the failed path, which can differ from the fallback temp path.
 			for (const key of ["path", "dest"]) {
@@ -416,6 +394,32 @@ export class OutputAccumulator {
 		this.tailBytes = byteLength(this.tailText);
 	}
 
+	/**
+	 * The retained tail, for display and as the fallback of `readFullOutput()`. Clipping drops the partial
+	 * first line of the tail. When the tail is only the end of one over-long line (plus blank lines),
+	 * nothing is left, so it keeps the end of that line instead.
+	 */
+	private getRetainedText(): string {
+		const clippedText = this.getSnapshotText();
+		return clippedText.trim().length === 0 ? this.tailText : clippedText;
+	}
+
+	/** The retained tail within `maxBytes`, marked as truncated only when output is missing. */
+	private readRetainedOutput(maxBytes: number): FullOutput {
+		let bytes = Buffer.from(this.getRetainedText(), "utf-8");
+		if (bytes.length > maxBytes) {
+			let start = bytes.length - maxBytes;
+			while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
+			bytes = bytes.subarray(start);
+		}
+		const tail = bytes.toString("utf-8");
+		const omitted = this.totalDecodedBytes - bytes.length;
+		if (omitted === 0) {
+			return { content: tail, truncated: false };
+		}
+		return { content: `[... ${omitted} bytes omitted ...]\n\n${tail}`, truncated: true };
+	}
+
 	private getSnapshotText(): string {
 		if (this.tailStartsAtLineBoundary) {
 			return this.tailText;
@@ -438,7 +442,7 @@ export class OutputAccumulator {
 
 	private getFullOutputTruncation(): FullOutputTruncation | undefined {
 		const omittedBytes = this.totalRawBytes - this.headCap - this.tailCap;
-		if (!this.tempFilePath || this.fullOutputError !== undefined || omittedBytes <= 0) return undefined;
+		if (this.fullOutputFile?.kind !== "saved" || omittedBytes <= 0) return undefined;
 		return { totalBytes: this.totalRawBytes, omittedBytes };
 	}
 
@@ -453,7 +457,7 @@ export class OutputAccumulator {
 			head.copy(this.logHead, this.logRoutedBytes);
 			rest = rest.subarray(head.length);
 			if (head.length === headRoom) {
-				this.tempFileStream?.write(this.logHead);
+				this.tempFile?.write(this.logHead);
 				this.logHead = undefined;
 			}
 		}
@@ -474,25 +478,15 @@ export class OutputAccumulator {
 	}
 
 	private ensureTempFile(): void {
-		if (this.tempFilePath || this.fullOutputError !== undefined) {
-			return;
-		}
-		let created: ReturnType<typeof createOutputFileStream>;
+		if (this.fullOutputFile) return;
 		try {
-			created = createOutputFileStream(this.tempFilePrefix, ".log");
+			this.tempFile = createOutputFileStream(this.tempFilePrefix, ".log");
 		} catch (error) {
 			// Recorded, not thrown: the caller's append or snapshot still succeeds.
-			this.recordLogFailure(error);
+			this.logFailure = { kind: "failed", error: this.describeLogFailure(error) };
+			this.rawChunks = [];
 			return;
 		}
-		const { path, stream } = created;
-		this.tempFilePath = path;
-		this.tempFileStream = stream;
-		// Capture even early open errors and record them as soon as they occur.
-		this.tempFileCompletion = finished(stream).then(
-			() => undefined,
-			(error: unknown) => this.recordLogFailure(error),
-		);
 		const chunks = this.rawChunks;
 		this.rawChunks = [];
 		for (const chunk of chunks) {

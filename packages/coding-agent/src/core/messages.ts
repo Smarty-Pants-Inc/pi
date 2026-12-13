@@ -38,6 +38,8 @@ export interface BashExecutionMessage {
 	fullOutputPath?: string;
 	/** Present only when the output log at `fullOutputPath` is capped and omits its middle. */
 	fullOutputTruncation?: FullOutputTruncation;
+	/** Why the full output could not be saved, when it was truncated. */
+	fullOutputError?: string;
 	timestamp: number;
 	/** If true, this message is excluded from LLM context (!! prefix) */
 	excludeFromContext?: boolean;
@@ -95,10 +97,8 @@ export function bashExecutionToText(msg: BashExecutionMessage): string {
 	} else if (msg.exitCode !== null && msg.exitCode !== undefined && msg.exitCode !== 0) {
 		text += `\n\nCommand exited with code ${msg.exitCode}`;
 	}
-	if (msg.truncated && msg.fullOutputPath) {
-		text += msg.fullOutputTruncation
-			? `\n\n[${formatCappedOutputLogNotice(msg.fullOutputPath, msg.fullOutputTruncation)}]`
-			: `\n\n[Output truncated. Full output: ${msg.fullOutputPath}]`;
+	if (msg.truncated) {
+		text += `\n\n[${bashTruncationNote(msg)}]`;
 	}
 	return text;
 }
@@ -115,6 +115,18 @@ export function formatCappedOutputLogNotice(fullOutputPath: string, truncation: 
 		`(${formatSize(omittedBytes)} of ${formatSize(totalBytes)}); ` +
 		`keeps first and last ${formatSize(retainedPerSide)}: ${fullOutputPath}`
 	);
+}
+
+/** What a truncated bash execution says about its full output: where it is, or why it could not be saved. */
+export function bashTruncationNote(
+	msg: Pick<BashExecutionMessage, "fullOutputPath" | "fullOutputError" | "fullOutputTruncation">,
+): string {
+	if (msg.fullOutputPath && msg.fullOutputTruncation) {
+		return formatCappedOutputLogNotice(msg.fullOutputPath, msg.fullOutputTruncation);
+	}
+	if (msg.fullOutputPath) return `Output truncated. Full output: ${msg.fullOutputPath}`;
+	if (msg.fullOutputError) return `Output truncated. Could not save the full output: ${msg.fullOutputError}`;
+	return "Output truncated";
 }
 
 export function createBranchSummaryMessage(summary: string, fromId: string, timestamp: string): BranchSummaryMessage {

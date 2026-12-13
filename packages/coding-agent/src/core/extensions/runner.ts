@@ -75,6 +75,7 @@ import type {
 	MessageEndEvent,
 	MessageEndEventResult,
 	MessageRenderer,
+	NativeOverflowQuery,
 	ProjectTrustContext,
 	ProjectTrustEvent,
 	ProjectTrustEventResult,
@@ -105,6 +106,7 @@ import type {
 	UserBashEventResult,
 	UserMessageRenderer,
 } from "./types.ts";
+import { NATIVE_OVERFLOW_ELIGIBLE } from "./types.ts";
 
 // Extension shortcuts compete with canonical keybinding ids from keybindings.json.
 // Only editor-global shortcuts are reserved here. Picker-specific bindings are not.
@@ -174,7 +176,8 @@ function isUserBashEventResult(value: unknown): value is UserBashEventResult {
 		(resultRecord.exitCode === undefined || typeof resultRecord.exitCode === "number") &&
 		typeof resultRecord.cancelled === "boolean" &&
 		typeof resultRecord.truncated === "boolean" &&
-		(resultRecord.fullOutputPath === undefined || typeof resultRecord.fullOutputPath === "string")
+		(resultRecord.fullOutputPath === undefined || typeof resultRecord.fullOutputPath === "string") &&
+		(resultRecord.fullOutputError === undefined || typeof resultRecord.fullOutputError === "string")
 	);
 }
 
@@ -442,6 +445,10 @@ export class ExtensionRunner {
 	) {
 		this.extensions = extensions;
 		this.runtime = runtime;
+		// A handler still running when its session is replaced must not report into the replacement's UI.
+		this.runtime.reportError = (error) => {
+			if (!this.staleMessage) this.emitError(error);
+		};
 		this.uiContext = noOpUIContext;
 		this.cwd = cwd;
 		this.sessionManager = sessionManager;
@@ -465,6 +472,7 @@ export class ExtensionRunner {
 		this.runtime.sendUserMessage = actions.sendUserMessage;
 		this.runtime.submitUserMessage = actions.submitUserMessage;
 		this.runtime.appendEntry = actions.appendEntry;
+		this.runtime.appendUsage = actions.appendUsage;
 		this.runtime.setSessionName = actions.setSessionName;
 		this.runtime.getSessionName = actions.getSessionName;
 		this.runtime.setLabel = actions.setLabel;
@@ -840,6 +848,50 @@ export class ExtensionRunner {
 		return false;
 	}
 
+	/** Only a normal, synchronous return can commit that listener's claim for this preparation. */
+	claimNativeOverflow(reason: NativeOverflowQuery["reason"], signal: AbortSignal): boolean {
+		const model = this.getModel();
+		if (!model || this.staleMessage) return false;
+		let claimed = false;
+		for (const extension of this.extensions) {
+			if (!extension.nativeOverflowListeners?.size) continue;
+			const report = (error: unknown) =>
+				this.runtime.reportError({
+					extensionPath: extension.path,
+					event: `events:${NATIVE_OVERFLOW_ELIGIBLE}`,
+					error: error instanceof Error ? error.message : String(error),
+					stack: error instanceof Error ? error.stack : undefined,
+				});
+			for (const listener of [...extension.nativeOverflowListeners]) {
+				signal.throwIfAborted();
+				let requested = false;
+				try {
+					const result = listener({
+						model: isolateValue(model),
+						signal,
+						reason,
+						claim: () => {
+							requested = true;
+						},
+					});
+					// The bus does not await handlers. Observe asynchronous failures, but never
+					// commit a provisional claim from a promise-returning listener.
+					if (
+						result != null &&
+						typeof result === "object" &&
+						"then" in result &&
+						typeof result.then === "function"
+					) {
+						void Promise.resolve(result).catch(report);
+					} else if (requested) claimed = true;
+				} catch (error) {
+					report(error);
+				}
+			}
+		}
+		return claimed;
+	}
+
 	getMessageRenderer(customType: string): MessageRenderer | undefined {
 		for (const ext of this.extensions) {
 			const renderer = ext.messageRenderers.get(customType);
@@ -854,8 +906,15 @@ export class ExtensionRunner {
 		return this.extensions.find((ext) => ext.userMessageRenderer)?.userMessageRenderer;
 	}
 
+	/** Markdown transformers in extension load order; each one leaves Markdown of unregistered surfaces unchanged. */
 	getMarkdownTransformers(): MarkdownTransformer[] {
-		return this.extensions.flatMap((ext) => (ext.markdownTransformer ? [ext.markdownTransformer] : []));
+		return this.extensions.flatMap((ext): MarkdownTransformer[] => {
+			if (!ext.markdownTransformer) return [];
+			const { transformer, messageTypes } = ext.markdownTransformer;
+			return [
+				(markdown, context) => (messageTypes.has(context.messageType) ? transformer(markdown, context) : markdown),
+			];
+		});
 	}
 
 	/** Renderers of calls to `toolName`: extension resolvers in load order, then `base`. */

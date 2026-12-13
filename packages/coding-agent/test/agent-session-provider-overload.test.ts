@@ -1322,29 +1322,32 @@ describe("AgentSession midstream provider overload replay", () => {
 	});
 
 	// smarty-dev#16938: transport failures keep their ordinary classification but stay final after output.
-	it.each([
-		{ message: "ETIMEDOUT", retryable: false },
-		{ message: "ECONNRESET", retryable: true },
-		{ message: "fetch failed", retryable: true },
-	])("does not replay partial output on $message alone", async ({ message, retryable }) => {
-		const { h, requests } = await setup([transportFailure(message), successfulText("must not be requested")], {
-			settings: {
-				compaction: { enabled: false },
-				retry: { maxRetries: 20, baseDelayMs: 1, fallbackModel: "faux/alternate" },
-			},
-		});
+	it.each(["ETIMEDOUT", "ECONNRESET", "fetch failed"])(
+		"does not replay partial output on %s alone",
+		async (message) => {
+			const { h, requests, getFetchCalls } = await setup(
+				[transportFailure(message), successfulText("must not be requested")],
+				{
+					settings: {
+						compaction: { enabled: false },
+						retry: { maxRetries: 20, baseDelayMs: 1, fallbackModel: "faux/alternate" },
+					},
+				},
+			);
 
-		await h.session.prompt("partial response followed by a transport error");
+			await h.session.prompt("partial response followed by a transport error");
 
-		expect(requests).toHaveLength(1);
-		expect(h.eventsOfType("auto_retry_start")).toEqual([]);
-		expect(h.eventsOfType("auto_retry_fallback")).toEqual([]);
-		const failure = assistantHistory(h).find((entry) => entry.stopReason === "error");
-		expect(failure?.content).toContainEqual({ type: "text", text: partialText });
-		expect(failure?.recovery?.retryable).toBe(retryable);
-		expect(failure?.recovery?.midstream).toBeUndefined();
-		expect(failure?.retry).toBeUndefined();
-	});
+			expect(requests).toHaveLength(1);
+			expect(getFetchCalls()).toBe(1);
+			expect(h.eventsOfType("auto_retry_start")).toEqual([]);
+			expect(h.eventsOfType("auto_retry_fallback")).toEqual([]);
+			const failure = assistantHistory(h).find((entry) => entry.stopReason === "error");
+			expect(failure?.content).toContainEqual({ type: "text", text: partialText });
+			expect(failure?.recovery).toEqual({ recovery: "retryable", retryable: true });
+			expect(failure?.recovery?.midstream).toBeUndefined();
+			expect(failure?.retry).toBeUndefined();
+		},
+	);
 
 	// smarty-dev#16938: a pre-output transport failure retains the normal retry budget.
 	it("keeps pre-output fetch failures on the ordinary retry path", async () => {

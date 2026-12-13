@@ -1,5 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
+import { getPathComparisonKey } from "../../utils/paths.ts";
 import { currentSessionOwnership } from "../session-ownership.ts";
 
 const fileMutationQueues = new Map<string, Promise<void>>();
@@ -14,13 +15,15 @@ function isMissingPathError(error: unknown): boolean {
 	);
 }
 
+// Platform casing too: a file that does not exist yet has no real path, so on
+// Windows `a.txt` and `A.txt` would otherwise get separate queues for one file.
 async function getMutationQueueKey(filePath: string): Promise<string> {
 	const resolvedPath = resolve(filePath);
 	try {
-		return await realpath(resolvedPath);
+		return getPathComparisonKey(await realpath(resolvedPath));
 	} catch (error) {
 		if (isMissingPathError(error)) {
-			return resolvedPath;
+			return getPathComparisonKey(resolvedPath);
 		}
 		throw error;
 	}
@@ -37,7 +40,7 @@ export async function withFileMutationQueue<T>(filePath: string, fn: () => Promi
 		owner?.assertActive();
 		// Native owned operations refuse symlinks; use their lexical key
 		// without an unowned realpath lookup.
-		const key = owner ? resolve(filePath) : await getMutationQueueKey(filePath);
+		const key = owner ? getPathComparisonKey(resolve(filePath)) : await getMutationQueueKey(filePath);
 		owner?.assertActive();
 		const currentQueue = fileMutationQueues.get(key) ?? Promise.resolve();
 

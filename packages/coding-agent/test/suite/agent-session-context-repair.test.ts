@@ -402,7 +402,8 @@ describe("AgentSession native tool-result context repair", () => {
 			expect(JSON.stringify(requests.at(-1))).not.toContain(payload);
 			expect(JSON.stringify(requests.at(-1))).toContain(`raw session entry ${raw.id}`);
 			if (repeat) {
-				expect(runtime.session.getLastAssistantText()).toBeUndefined();
+				// #12119: empty error turns do not replace the previous text returned by /copy.
+				expect(runtime.session.getLastAssistantText()).toBe("previous completed answer");
 				expect(events.filter((event) => event.type === "compaction_end").at(-1)).toMatchObject({
 					errorMessage: expect.stringContaining("after one compact-and-retry attempt"),
 					willRetry: false,

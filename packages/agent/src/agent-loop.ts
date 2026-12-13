@@ -6,11 +6,14 @@
 import {
 	type AssistantMessage,
 	type AssistantMessageEventStream,
+	type ClientIdentity,
 	EventStream,
 	getCurrentTools,
 	getToolStateChanges,
 	lazyStream,
+	mergeClientIdentity,
 	normalizeContext,
+	PI_ATTRIBUTION,
 	type SystemMessage,
 	type ToolResultMessage,
 	type ToolStateChanges,
@@ -58,6 +61,12 @@ async function raceSetupAbort<T>(setup: () => T | PromiseLike<T>, signal?: Abort
 
 /** sourceMessage identifies queued input when tool declaration normalization copies it. */
 export type AgentEventSink = (event: AgentEvent, sourceMessage?: AgentMessage) => Promise<void> | void;
+
+/**
+ * Request identity of agent loops: pi-ai's defaults with provider attribution to pi. `AgentLoopConfig.identity`
+ * overrides it field by field.
+ */
+export const DEFAULT_AGENT_IDENTITY: ClientIdentity = { attribution: PI_ATTRIBUTION };
 
 /**
  * Start an agent loop with a new prompt message.
@@ -568,9 +577,11 @@ async function streamAssistantResponse(
 					streamFunction(config.model, llmContext, {
 						...config,
 						apiKey: resolvedApiKey,
+						identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
 						signal,
 					}),
 				),
+			undefined,
 			signal,
 		);
 	} catch (error) {
@@ -779,7 +790,7 @@ async function executeToolCallsSequential(
 			await emitToolResultMessage(toolResultMessage, emitFinalizedEvent);
 			finalizedCalls.push(finalized);
 			messages.push(toolResultMessage);
-			if (failure || signal?.aborted) break;
+			if (failure) break;
 		}
 	} catch (error) {
 		// Preserve earlier finalized messages without normalizing an unexpected execution failure.
@@ -840,7 +851,7 @@ async function executeToolCallsParallel(
 			} satisfies FinalizedToolCallOutcome;
 			await emitToolExecutionEnd(finalized, emitFinalizedEvent);
 			finalizedCalls.push(finalized);
-			if (firstEmissionError || signal?.aborted) {
+			if (firstEmissionError) {
 				break;
 			}
 			continue;
@@ -875,9 +886,6 @@ async function executeToolCallsParallel(
 			await emitToolExecutionEnd(finalized, emitFinalizedEvent);
 			return finalized;
 		});
-		if (signal?.aborted) {
-			break;
-		}
 	}
 
 	// A preflight failure skips execution, but every published start still needs an end.
@@ -969,6 +977,15 @@ async function prepareToolCall(
 	signal: AbortSignal | undefined,
 	tools: readonly AgentTool<any>[] = currentContext.tools ?? [],
 ): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
+	// Once aborted, skip preparation and the hooks; callers still record this result, so no call
+	// is left without one (#9986).
+	if (signal?.aborted) {
+		return {
+			kind: "immediate",
+			result: createErrorToolResult("Operation aborted"),
+			isError: true,
+		};
+	}
 	const tool = tools.find((t) => t.name === toolCall.name);
 	if (!tool) {
 		return {
@@ -1009,13 +1026,6 @@ async function prepareToolCall(
 					isError: true,
 				};
 			}
-		}
-		if (signal?.aborted) {
-			return {
-				kind: "immediate",
-				result: createErrorToolResult("Operation aborted"),
-				isError: true,
-			};
 		}
 		return {
 			kind: "prepared",
@@ -1061,8 +1071,9 @@ export interface RunToolCallOptions extends ToolCallHooks {
  * messages. Tools that call other tools use this so the hooks (for example permission checks)
  * apply to those calls too.
  *
- * Never rejects for tool failures: unknown tools, validation errors, blocked calls, and thrown
- * errors come back as `isError: true`.
+ * Never rejects for tool failures: an aborted `signal`, unknown tools, validation errors, blocked
+ * calls, and thrown errors come back as `isError: true`. An aborted `signal` is checked first,
+ * before the hooks run.
  */
 export async function runToolCall(toolCall: AgentToolCall, options: RunToolCallOptions): Promise<AgentToolCallOutcome> {
 	const { assistantMessage, context, signal } = options;

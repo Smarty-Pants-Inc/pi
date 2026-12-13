@@ -333,6 +333,8 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 	private readonly escapeTimeoutMs: number;
 	private pasteMode: boolean = false;
 	private pasteBuffer: string = "";
+	/** The last characters of the paste so far, which may start an end marker split across chunks. */
+	private pasteTail: string = "";
 	private pendingKittyPrintableCodepoint: number | undefined;
 	private replyDeadline = false;
 	private discardTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -393,19 +395,22 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		}
 
 		if (this.pasteMode) {
-			// Search only where the end marker can newly appear: input may arrive one byte at a time.
-			const searchFrom = Math.max(0, this.pasteBuffer.length - BRACKETED_PASTE_END.length + 1);
+			// Only the new text is searched, so a large paste arriving in many chunks is not rescanned per chunk.
+			const searched = this.pasteTail + this.buffer;
+			const found = searched.indexOf(BRACKETED_PASTE_END);
+			const endIndex = found === -1 ? -1 : this.pasteBuffer.length - this.pasteTail.length + found;
 			this.pasteBuffer += this.buffer;
+			this.pasteTail = searched.slice(1 - BRACKETED_PASTE_END.length);
 			this.buffer = "";
 			this.scanOffset = 0;
 
-			const endIndex = this.pasteBuffer.indexOf(BRACKETED_PASTE_END, searchFrom);
 			if (endIndex !== -1) {
 				const pastedContent = this.pasteBuffer.slice(0, endIndex);
 				const remaining = this.pasteBuffer.slice(endIndex + BRACKETED_PASTE_END.length);
 
 				this.pasteMode = false;
 				this.pasteBuffer = "";
+				this.pasteTail = "";
 				this.pendingKittyPrintableCodepoint = undefined;
 
 				this.emit("paste", pastedContent);
@@ -437,6 +442,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			this.buffer = this.buffer.slice(startIndex + BRACKETED_PASTE_START.length);
 			this.pasteMode = true;
 			this.pasteBuffer = this.buffer;
+			this.pasteTail = this.buffer.slice(1 - BRACKETED_PASTE_END.length);
 			this.buffer = "";
 			this.scanOffset = 0;
 
@@ -447,6 +453,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 
 				this.pasteMode = false;
 				this.pasteBuffer = "";
+				this.pasteTail = "";
 				this.pendingKittyPrintableCodepoint = undefined;
 
 				this.emit("paste", pastedContent);
@@ -613,6 +620,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		this.scanOffset = 0;
 		this.pasteMode = false;
 		this.pasteBuffer = "";
+		this.pasteTail = "";
 		this.pendingKittyPrintableCodepoint = undefined;
 	}
 

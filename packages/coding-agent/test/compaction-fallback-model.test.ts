@@ -706,7 +706,14 @@ describe("native compaction single fallback", () => {
 			cacheRead: 2 * sum,
 			cacheWrite: sum,
 			totalTokens: 13 * sum,
-			cost: { input: sum, output: 2 * sum, cacheRead: 3 * sum, cacheWrite: 4 * sum, total: 10 * sum },
+			cost: {
+				input: sum,
+				output: 2 * sum,
+				cacheRead: 3 * sum,
+				cacheWrite: 4 * sum,
+				total: 10 * sum,
+				...(part === "split" ? { totalFromProvider: false } : {}),
+			},
 		});
 		expect(f.requests.map(({ model }) => model.id)).toEqual(
 			part === "split" ? [primary.id, primary.id] : [primary.id],

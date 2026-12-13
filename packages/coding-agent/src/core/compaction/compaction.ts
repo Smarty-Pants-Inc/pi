@@ -380,7 +380,7 @@ export function estimateTokens(message: AgentMessage): number {
 			return Math.ceil(chars / 4);
 		}
 		case "bashExecution": {
-			// !! output remains in history but is intrinsically absent from model context.
+			// !! output is excluded from the LLM context (see convertToLlm)
 			if (message.excludeFromContext) return 0;
 			chars = message.command.length + message.output.length;
 			return Math.ceil(chars / 4);
@@ -1227,6 +1227,7 @@ export async function compact(
 				retry,
 				callbacks,
 				sessionId,
+				customInstructions,
 			);
 			// Merge into single summary
 			summary = `${historyText}${turnSeparator}${turnPrefixResult.text}`;
@@ -1347,11 +1348,15 @@ async function generateTurnPrefixSummary(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	customInstructions?: string,
 	limits?: SummarizationLimits,
 ): Promise<{ text: string; usage: Usage }> {
 	const llmMessages = convertToLlm(messages);
 	const conversationText = serializeConversation(llmMessages);
-	const promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	let promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	if (customInstructions) {
+		promptText = `${promptText}\n\nAdditional focus: ${customInstructions}`;
+	}
 
 	const response = await completeSummarization(
 		model,

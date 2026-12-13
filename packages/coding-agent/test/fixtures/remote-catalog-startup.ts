@@ -7,7 +7,7 @@ import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.ts
 
 const mode = process.argv[2];
 const requests: string[] = [];
-const modelId = "claude-sonnet-4-5";
+const modelId = "claude-sonnet-4-6";
 Object.defineProperty(process.stdin, "isTTY", { value: mode === "interactive" });
 Object.defineProperty(process.stdout, "isTTY", { value: mode === "interactive" });
 
@@ -56,7 +56,7 @@ setTimeout(() => {
 await main([
 	...(mode === "rpc" ? ["--mode", "rpc"] : []),
 	"--model",
-	"anthropic/claude-sonnet-4-5",
+	`anthropic/${modelId}`,
 	"--no-session",
 	"--no-extensions",
 	"--no-skills",

@@ -18,6 +18,9 @@ export const ASSISTANT_DIAGNOSTIC_TYPES = [
 	"pi_messages_rewrite",
 	"anthropic_input_transformations",
 	"anthropic_strict_tools_fallback",
+	"anthropic_thread_fallback",
+	"bedrock_strict_tools_fallback",
+	"openai_input_transformations",
 	"anthropic_model_fallback",
 	"request_images_omitted",
 ] as const;
@@ -28,7 +31,7 @@ export interface AssistantMessageDiagnostic {
 	type: AssistantMessageDiagnosticType;
 	/** Local time Pi recorded the diagnostic. */
 	timestamp: number;
-	/** `anthropic_input_transformations` only: how many thinking blocks the provider dropped from the input. */
+	/** Input transformations: number of thinking blocks the provider dropped from the input. */
 	thinkingBlocksDropped?: number;
 	/** `anthropic_model_fallback` only: Pi's count of observed fallback markers, including start markers. */
 	fallbackCount?: number;
@@ -108,7 +111,7 @@ export function projectAssistantMessageDiagnostics(value: unknown): AssistantMes
 		// or a fragment of one, so it is dropped (smarty-dev#5822 pi#202 round 2).
 		if (
 			owned &&
-			type === "anthropic_input_transformations" &&
+			(type === "anthropic_input_transformations" || type === "openai_input_transformations") &&
 			typeof thinkingBlocksDropped === "number" &&
 			Number.isSafeInteger(thinkingBlocksDropped) &&
 			thinkingBlocksDropped >= 0
@@ -233,6 +236,13 @@ const KNOWN_RAW_STOP_REASONS: ReadonlySet<string> = new Set([
 	"error",
 	"end",
 	"sensitive",
+	// OpenRouter reports normalized and native stop reasons together.
+	"stop.MALFORMED_RESPONSE",
+	"stop.end_turn",
+	"stop.OTHER",
+	"stop.SAFETY",
+	"tool_calls.STOP",
+	"error.MALFORMED_FUNCTION_CALL",
 	// OpenAI Responses and Codex (`status` or `status.incompleteReason`)
 	"completed",
 	"failed",
@@ -253,6 +263,9 @@ const KNOWN_RAW_STOP_REASONS: ReadonlySet<string> = new Set([
 	"PROHIBITED_CONTENT",
 	"SPII",
 	"MALFORMED_FUNCTION_CALL",
+	"MALFORMED_RESPONSE",
+	"CONTINUATION",
+	"requires_action",
 	"IMAGE_SAFETY",
 	"UNEXPECTED_TOOL_CALL",
 	"FINISH_REASON_UNSPECIFIED",

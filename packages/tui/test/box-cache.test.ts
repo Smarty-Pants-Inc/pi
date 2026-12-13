@@ -42,13 +42,16 @@ describe("Box render cache", () => {
 		assert.deepStrictEqual(box.render(6), [" a    ", " b2   ", " b3   "]);
 	});
 
-	it("rebuilds when the background function output changes", () => {
+	it("rebuilds on theme invalidation without sampling the background on each frame", () => {
 		let color = "1";
 		const box = new Box(0, 0, (text) => `<${color}>${text}`);
 		box.addChild(child(["x"]));
 		const first = box.render(3);
 		assert.strictEqual(box.render(3), first);
 		color = "2";
+		// #13061: theme changes invalidate the box; unchanged frames must reuse their rows.
+		assert.strictEqual(box.render(3), first);
+		box.invalidate();
 		assert.notStrictEqual(box.render(3), first);
 		assert.ok(box.render(3)[0].includes("<2>"));
 	});

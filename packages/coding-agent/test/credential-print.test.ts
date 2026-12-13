@@ -24,6 +24,33 @@ describe("credential print commands", () => {
 		await expect(resolveCredentialForPrint(args, runtime, "api_key")).resolves.toBe("test-api-key");
 	});
 
+	test("resolves --model without --provider only among catalog models of configured providers", async () => {
+		const runtime = await createRuntime(
+			AuthStorage.inMemory({
+				openai: { type: "api_key", key: "openai-test-key" },
+				anthropic: { type: "api_key", key: "anthropic-test-key" },
+			}),
+		);
+
+		// anthropic has no gpt-5.5; an uncatalogued id on a configured provider must not count as a match.
+		await expect(resolveCredentialForPrint(parseArgs(["--model", "gpt-5.5"]), runtime, "api_key")).resolves.toBe(
+			"openai-test-key",
+		);
+	});
+
+	test("resolves --model without --provider for a key from an environment variable", async () => {
+		// #12667: only auth.json credentials were considered, so env and models.json keys gave "Model not found".
+		vi.stubEnv("OPENAI_API_KEY", "env-test-key");
+		try {
+			const runtime = await createRuntime(AuthStorage.inMemory({}));
+			await expect(
+				resolveCredentialForPrint(parseArgs(["--model", "openai/gpt-5.5"]), runtime, "api_key"),
+			).resolves.toBe("env-test-key");
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	test("prints bearer tokens resolved from an Authorization header", async () => {
 		const runtime = await createRuntime(
 			AuthStorage.inMemory({

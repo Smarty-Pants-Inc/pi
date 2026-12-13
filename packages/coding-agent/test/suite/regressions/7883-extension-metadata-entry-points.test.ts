@@ -309,7 +309,7 @@ export default function (pi) { bridge.api = pi; }
 			["message renderer", extension.messageRenderers.get("bound")!],
 			["entry renderer", extension.entryRenderers!.get("bound")!],
 			["user renderer", extension.userMessageRenderer!],
-			["markdown transformer", extension.markdownTransformer!],
+			["markdown transformer", extension.markdownTransformer!.transformer],
 			["event handler", extension.handlers.get("agent_start")![0]!],
 			["tool renderer resolver", extension.toolRenderers![1]!],
 			["virtual-model route", runtime.pendingVirtualModelRegistrations[0]!.definition.route],

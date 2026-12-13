@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import {
 	type AssistantImages,
 	type ClassifierResult,
@@ -139,8 +139,7 @@ async function run(chat: ReturnType<typeof modelsChat>, code: string, env?: Exec
 	return { text, message, usage };
 }
 
-// Fork-intended skip: fork admission disabled awaiting review (pi#131).
-describe.skip("code mode models.*", () => {
+describe("code mode models.*", () => {
 	it("reads the model catalog without credentials in headers", async () => {
 		const chat = modelsChat();
 		const { text } = await run(

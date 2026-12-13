@@ -204,8 +204,7 @@ describe("portable bash full output files", () => {
 		});
 	}
 
-	// PR #102: cancellation during the final stream join must not report successful execution.
-	it("executor reports cancellation during the final full-output flush", async () => {
+	it("keeps a completed command's exit status when aborted during the final full-output flush", async () => {
 		const controller = new AbortController();
 		const text = "fake row\n".repeat(3000);
 		const createWriteStream = vi.mocked(nodeFs.createWriteStream).getMockImplementation();
@@ -229,8 +228,9 @@ describe("portable bash full output files", () => {
 			},
 			{ signal: controller.signal },
 		);
-		expect(result.cancelled).toBe(true);
-		expect(result.exitCode).toBeUndefined();
+		expect(controller.signal.aborted).toBe(true);
+		expect(result.cancelled).toBe(false);
+		expect(result.exitCode).toBe(0);
 		expect(result.truncated).toBe(true);
 		expect(result.fullOutputPath).toBe(spillPaths[0]);
 		expect(readFileSync(spillPaths[0], "utf8")).toBe(text);

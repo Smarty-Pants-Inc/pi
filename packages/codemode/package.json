@@ -1,6 +1,6 @@
 {
 	"name": "@earendil-works/pi-codemode",
-	"version": "1.2.0",
+	"version": "1.10.0",
 	"description": "Sandboxed JavaScript execution where the only capability is calling injected tools",
 	"type": "module",
 	"main": "./dist/index.js",
@@ -15,6 +15,16 @@
 			"source": "./src/declarations.ts",
 			"types": "./dist/declarations.d.ts",
 			"import": "./dist/declarations.js"
+		},
+		"./names": {
+			"source": "./src/names.ts",
+			"types": "./dist/names.d.ts",
+			"import": "./dist/names.js"
+		},
+		"./discovery": {
+			"source": "./src/discovery.ts",
+			"types": "./dist/discovery.d.ts",
+			"import": "./dist/discovery.js"
 		},
 		"./source": {
 			"source": "./src/source.ts",
@@ -42,7 +52,7 @@
 		"README.md"
 	],
 	"scripts": {
-		"clean": "shx rm -rf dist",
+		"clean": "node ../../scripts/package-files.mjs clean dist",
 		"build": "tsc -p tsconfig.build.json",
 		"test": "vitest --run",
 		"prepublishOnly": "npm run clean && npm run build"
@@ -70,7 +80,6 @@
 		"quickjs-wasi": "3.6.2"
 	},
 	"devDependencies": {
-		"shx": "0.3.4",
-		"vitest": "4.1.11"
+		"vitest": "4.1.12"
 	}
 }

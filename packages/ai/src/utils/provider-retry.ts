@@ -1,5 +1,6 @@
-import type { ProviderRequestOptions } from "../types.ts";
+import type { ProviderRequestOptions, ProviderResponse } from "../types.ts";
 import { smartyLimitMessage } from "./error-body.ts";
+import { providerResponse } from "./provider-observation.ts";
 
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
 
@@ -9,6 +10,11 @@ interface ProviderRetryOptions extends Pick<ProviderRequestOptions, "beforeProvi
 	signal?: AbortSignal;
 	/** HTTP statuses that fail at once although the default policy would retry them. */
 	noRetryStatuses?: readonly number[];
+	/**
+	 * Called for each attempt that failed with an HTTP status, before the retry decision. SDKs reject non-2xx
+	 * responses, so this is the only place their validated status reaches the caller's `onResponse`.
+	 */
+	onErrorResponse?: (response: ProviderResponse) => void | Promise<void>;
 }
 
 interface ProviderError extends Error {
@@ -138,6 +144,9 @@ export async function retryProviderRequest<T>(
 			return await request();
 		} catch (error) {
 			if (options.signal?.aborted) throw createAbortError(options.signal);
+			if (isProviderError(error) && error.status !== undefined) {
+				await options.onErrorResponse?.(providerResponse(error.status));
+			}
 			if (retriesRemaining <= 0 || !isProviderError(error) || !isRetryableProviderError(error)) throw error;
 			if (error.status !== undefined && options.noRetryStatuses?.includes(error.status)) throw error;
 

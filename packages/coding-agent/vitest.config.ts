@@ -1,6 +1,10 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig, mergeConfig } from "vitest/config";
+import { createTestTraceRoot } from "../../scripts/coding-agent-test-traces.ts";
 import baseConfig, { workspaceSourcePaths } from "../../vitest.base.ts";
+
+// Scope the run directory to this project, including when the root Vitest pool runs other packages.
+const temp = createTestTraceRoot("pi-test-");
 
 export default mergeConfig(
 	baseConfig,
@@ -8,12 +12,13 @@ export default mergeConfig(
 		test: {
 			globals: true,
 			environment: "node",
+			setupFiles: ["./test/package-cwd.ts"],
 			// Forge has two vCPUs; Vitest's default reserves one and serializes all files.
-			// Keep local worker selection unchanged and retain per-file isolation in CI.
-			maxWorkers: process.env.CI ? 2 : undefined,
+			// Only cap standalone runs. Projects in the root pool must share its worker count.
+			maxWorkers: process.env.CI && process.cwd() === import.meta.dirname ? 2 : undefined,
 			testTimeout: 30000,
 			// Tests run offline by default; opt in with allowNetwork() from test/test-network-env.ts.
-			env: { PI_OFFLINE: "1" },
+			env: { PI_OFFLINE: "1", TMPDIR: temp, TMP: temp, TEMP: temp },
 			unstubEnvs: true,
 			reporters: process.env.GITHUB_ACTIONS ? ["dot", "github-actions"] : ["dot"],
 			silent: "passed-only",

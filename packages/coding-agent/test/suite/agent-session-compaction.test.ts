@@ -19,6 +19,9 @@ import { estimateProjectedContextTokens, estimateTokens } from "../../src/core/c
 import type { ContextEditEntryDraft, SessionBeforePrepareCompactEvent } from "../../src/index.ts";
 import { createHarness, getMessageText, getUserTexts, type Harness } from "./harness.ts";
 
+// #11738: steering and explicit resubmission must carry a decodable image through normalization.
+const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
 type SessionWithCompactionInternals = {
 	_checkCompaction: (
 		assistantMessage: AssistantMessage,
@@ -1084,7 +1087,7 @@ describe("AgentSession compaction characterization", () => {
 				"queued second before compaction",
 				"queued during compaction",
 			];
-			const images: ImageContent[] = [{ type: "image", data: "synthetic-image", mimeType: "image/png" }];
+			const images: ImageContent[] = [{ type: "image", data: tinyPng, mimeType: "image/png" }];
 			let queueOwnedAtPreparation = false;
 			let recovering = false;
 			let requestedAfterFailure = false;
@@ -1215,14 +1218,7 @@ describe("AgentSession compaction characterization", () => {
 		async (queue) => {
 			const clearedTexts = ["clear image", "clear second", "clear preparation arrival"];
 			const laterTexts = ["keep later first", "keep later second"];
-			// Valid PNG: explicit resubmission now runs v0.87 image normalization.
-			const images: ImageContent[] = [
-				{
-					type: "image",
-					data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
-					mimeType: "image/png",
-				},
-			];
+			const images: ImageContent[] = [{ type: "image", data: tinyPng, mimeType: "image/png" }];
 			let markPreparationStarted = () => {};
 			const preparationStarted = new Promise<void>((resolve) => {
 				markPreparationStarted = resolve;
