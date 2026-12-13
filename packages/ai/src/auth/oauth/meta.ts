@@ -16,6 +16,7 @@
 import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { oauthAuthorizationError } from "./credential-response.ts";
 import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
+import { trustedHttpUrl } from "./trusted-url.ts";
 
 // Muse Code CLI client id.
 const CLIENT_ID = "1031625952748946";
@@ -58,18 +59,6 @@ async function readJson(response: Response): Promise<Record<string, unknown> | n
 /** Credential endpoint text can echo submitted or issued secrets: keep only the protocol error code. */
 function errorDetail(json: Record<string, unknown> | null, secrets: readonly string[] = []): string {
 	return typeof json?.error === "string" ? `: ${oauthAuthorizationError(json.error, secrets)}` : "";
-}
-
-/** The verification URI is opened in the user's browser; only http(s) URLs are trusted. */
-function trustedHttpUrl(value: unknown): string | null {
-	if (typeof value !== "string" || !value) return null;
-	try {
-		const url = new URL(value);
-		if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-		return url.href;
-	} catch {
-		return null;
-	}
 }
 
 function positiveNumber(value: unknown): number | undefined {

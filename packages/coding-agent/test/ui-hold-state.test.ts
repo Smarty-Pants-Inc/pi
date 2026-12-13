@@ -27,6 +27,7 @@ type Mode = {
 };
 
 const modes: Mode[] = [];
+const editorFailure = { status: "failed", message: "editor failed" } as const;
 
 function createMode(tuiMode: "regular" | "fullscreen" = "regular"): Mode {
 	const editor = Object.assign(new Text("", 0, 0), {
@@ -45,6 +46,10 @@ function createMode(tuiMode: "regular" | "fullscreen" = "regular"): Mode {
 		}),
 		editor,
 		editorContainer,
+		chatContainer: new Container(),
+		extensionDialogs: [],
+		extensionOverlays: new Map(),
+		nextBlockingOverlayId: 0,
 		uiHolds: new Set<{ reason: "custom" | "editor"; cancel?: () => void }>(),
 		keybindings: new KeybindingsManager(),
 		programStatus: { setBlocked: vi.fn() },
@@ -421,7 +426,7 @@ describe("host UI hold state (smarty-dev#2440, smarty-code#870)", () => {
 	it.each(["stop", "start"] as const)("releases external editor holds when terminal %s throws", async (method) => {
 		const mode = createMode();
 		const ui = mode.createExtensionUIContext();
-		externalEditor.run.mockResolvedValueOnce({ status: "failed" });
+		externalEditor.run.mockResolvedValueOnce(editorFailure);
 		vi.spyOn(mode.ui, method).mockImplementationOnce(() => {
 			throw new Error("terminal failed");
 		});
@@ -443,7 +448,7 @@ describe("host UI hold state (smarty-dev#2440, smarty-code#870)", () => {
 		const pending = mode.handleOpenExternalEditor();
 		expect(ui.holdState()).toBe("editor");
 		if (exit === "throw") fail(new Error("editor failed"));
-		else finish(exit === "complete" ? { status: "complete", content: "edited" } : { status: "failed" });
+		else finish(exit === "complete" ? { status: "complete", content: "edited" } : editorFailure);
 		if (exit === "throw") await expect(pending).rejects.toThrow("editor failed");
 		else await pending;
 		expect(ui.holdState()).toBeUndefined();
@@ -471,7 +476,7 @@ describe("host UI hold state (smarty-dev#2440, smarty-code#870)", () => {
 			await dialog;
 			expect(ui.holdState()).toBe("editor");
 			if (exit === "throw") fail(new Error("editor failed"));
-			else finish(exit === "complete" ? { status: "complete", content: "edited" } : { status: "failed" });
+			else finish(exit === "complete" ? { status: "complete", content: "edited" } : editorFailure);
 			if (exit === "throw") await expect(pending).rejects.toThrow("editor failed");
 			else await pending;
 			expect(ui.holdState()).toBeUndefined();

@@ -10,6 +10,7 @@ import { splitIncompleteAnsiSuffix, stripAnsi } from "../utils/ansi.ts";
 import { sanitizeBinaryOutput } from "../utils/shell.ts";
 import { appendErrorNotice, type BashOperations } from "./tools/bash.ts";
 import { type FullOutputTruncation, OutputAccumulator } from "./tools/output-accumulator.ts";
+import { DEFAULT_MAX_BYTES, truncateTail } from "./tools/truncate.ts";
 
 // ============================================================================
 // Types
@@ -31,7 +32,7 @@ export interface BashResult {
 	cancelled: boolean;
 	/** Whether the output was truncated */
 	truncated: boolean;
-	/** Path to temp file containing full output (if output exceeded truncation threshold) */
+	/** Path to temp file containing full output (if output exceeded truncation threshold and the file could be saved) */
 	fullOutputPath?: string;
 	/** Present only when the full-output log omits part of the output. */
 	fullOutputTruncation?: FullOutputTruncation;
@@ -57,6 +58,13 @@ export async function executeBashWithOperations(
 	// the sanitized output, as before.
 	const output = new OutputAccumulator({ tempFilePrefix: "pi-bash" });
 
+	// User bash rolls at chunk boundaries (#10164). A line spanning a discarded chunk
+	// must not hide the start of a retained chunk that fits in the display.
+	const maxOutputBytes = DEFAULT_MAX_BYTES * 2;
+	let outputChunks: string[] = [];
+	let firstChunk = 0;
+	let outputBytes = 0;
+	let acceptingOutput = true;
 	const decoder = new TextDecoder();
 	// Unfinished escape sequence at the end of the previous chunk, completed by the next chunk.
 	let pendingAnsi = "";
@@ -66,10 +74,23 @@ export async function executeBashWithOperations(
 		const text = sanitizeBinaryOutput(stripAnsi(rawText)).replace(/\r/g, "");
 		if (!text) return;
 		output.append(Buffer.from(text, "utf-8"));
+		outputChunks.push(text);
+		outputBytes += text.length;
+		// The accumulator itself retains a bounded tail for a single oversized chunk.
+		while (outputBytes > maxOutputBytes) {
+			outputBytes -= outputChunks[firstChunk].length;
+			outputChunks[firstChunk++] = "";
+		}
+		// Compact in batches instead of shifting the whole window for each tiny chunk.
+		if (firstChunk * 2 >= outputChunks.length) {
+			outputChunks = outputChunks.slice(firstChunk);
+			firstChunk = 0;
+		}
 		options?.onChunk?.(text);
 	};
 
 	const onData = (data: Buffer) => {
+		if (!acceptingOutput) return;
 		const { complete, pending } = splitIncompleteAnsiSuffix(pendingAnsi + decoder.decode(data, { stream: true }));
 		pendingAnsi = pending;
 		appendText(complete);
@@ -86,6 +107,9 @@ export async function executeBashWithOperations(
 			// after the log is closed, carrying the cap notice when the log omits output.
 			if (!options?.signal?.aborted) execError = { error };
 		}
+		// Descendant output and late aborts during log flush cannot change a completed command.
+		acceptingOutput = false;
+		const cancelled = options?.signal?.aborted ?? false;
 		const rest = pendingAnsi + decoder.decode();
 		pendingAnsi = "";
 		appendText(rest);
@@ -93,15 +117,17 @@ export async function executeBashWithOperations(
 		output.snapshot({ persistIfTruncated: true });
 		await output.closeTempFile();
 		const snapshot = output.snapshot();
-		const cancelled = options?.signal?.aborted ?? false;
-		let text = snapshot.content;
+		let text = outputBytes ? truncateTail(outputChunks.join("")).content : snapshot.content;
 		const logTruncation = snapshot.fullOutputTruncation;
 		let notice: string | undefined;
 		if (snapshot.fullOutputError) {
 			notice = `[Output log unavailable: ${snapshot.fullOutputError}]`;
-			text += `\n\n${notice}`;
-			// The live ! component consumes streaming chunks, not the final output text.
-			options?.onChunk?.(`\n\n${notice}`);
+			// Truncated output already carries a warning through bashTruncationNote. A log
+			// opened for the chunk-count limit can fail even when the output fits.
+			if (!snapshot.truncation.truncated) {
+				text += `\n\n${notice}`;
+				options?.onChunk?.(`\n\n${notice}`);
+			}
 		} else if (logTruncation && snapshot.fullOutputPath) {
 			// Session and RPC copies keep only the output text, so the notice must live in it.
 			notice = `[Output log capped: ${logTruncation.omittedBytes} of ${logTruncation.totalBytes} bytes omitted from ${snapshot.fullOutputPath}]`;
@@ -126,10 +152,5 @@ export async function executeBashWithOperations(
 	}
 	if (execError) throw execError.error;
 	if (!bashResult) throw new Error("Bash execution produced no result");
-	// An abort can arrive while the full-output stream is being flushed.
-	if (options?.signal?.aborted) {
-		bashResult.cancelled = true;
-		bashResult.exitCode = undefined;
-	}
 	return bashResult;
 }

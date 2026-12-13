@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { installCodingAgentConsumer, packReleasePackages, smokeTestCodingAgentConsumer } from "./coding-agent-consumer.mjs";
+import { cleanupTestTree, createTestTraceRoot } from "./coding-agent-test-traces.ts";
 
 const codingAgentName = "@earendil-works/pi-coding-agent";
 const devPackages = ["pi-client", "pi-protocol", "pi-server"].map((name) => `@earendil-works/${name}`);
 
 function createFixture(t, { importServer = false, declareServer = false } = {}) {
-	const root = mkdtempSync(join(tmpdir(), "pi-consumer-test-"));
-	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const root = createTestTraceRoot("pi-consumer-test-");
+	t.after(() => cleanupTestTree(root));
 	const packages = [codingAgentName, "@earendil-works/chord", ...devPackages].map((name) => ({
 		name,
 		directory: join(root, "packages", name.split("/")[1]),
@@ -121,6 +121,23 @@ test("installs only coding-agent directly and uses overrides only for declared r
 	const experimental = join(directory, "node_modules", codingAgentName, "dist/experimental");
 	mkdirSync(experimental);
 	assert.throws(() => smokeTestCodingAgentConsumer(directory), /contains development-only code/);
+});
+
+// The normal --version probe does not create a session. Simulate a partial write and crash.
+test("keeps the original smoke profile outside the disposable install after failure", (t) => {
+	const directory = createFixture(t);
+	writeFileSync(join(directory, "node_modules", codingAgentName, "dist/cli.js"), `
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+const session = join(process.env.HOME, "session.jsonl");
+writeFileSync(session, "{");
+writeFileSync("session-path", session);
+throw new Error("interrupted smoke");
+`);
+	assert.throws(() => smokeTestCodingAgentConsumer(directory), /interrupted smoke/);
+	const session = readFileSync(join(directory, "session-path"), "utf8");
+	assert.equal(session.startsWith(dirname(directory)), false);
+	assert.equal(readFileSync(session, "utf8"), "{");
 });
 
 // These failures exercise the probe with synthetic packages, not actual Pi artifact qualification.

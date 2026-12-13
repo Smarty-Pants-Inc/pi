@@ -31,32 +31,55 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	// Sign in with ChatGPT: the subscription's shared usage limit, which resets
 	// after hours rather than seconds.
 	"subscription_sharing_usage_limit_exceeded",
-
 	// Known final gateway/ChatGPT refusals can arrive as streamed codes or error types without a
 	// provider_limit diagnostic. They must win over an accompanying HTTP 5xx (smarty-dev#16938).
 	"\\bsmarty_limit\\b",
 	"\\busage_limit_reached\\b",
 	"\\busage_not_included\\b",
+
+	// Sign in with ChatGPT on a ChatGPT Business plan: a usage limit set by the
+	// workspace admin. Only the admin can raise it.
+	"subscription_sharing_workplace_individual_usage_limit_exceeded",
+
+	// Zhipu/Z.ai (open.bigmodel.cn) error code 1308: the plan's usage limit is
+	// reached, sent as HTTP 429. It resets after hours, not seconds (#11537).
+	'"code"\\s*:\\s*"?1308(?![0-9])',
+
+	// Google AI Ultra plan: the monthly allowance shared by all plan models, and a model the plan does not
+	// include (a 429 with a limit of zero). The first is Google's own allowance text; the others are hints
+	// api/google-interactions-errors.ts adds to Google's text, which may read "429 ... rate limit exceeded".
+	"reached (?:your monthly|today's) .*?(?:allowance|limit)",
+	"Monthly Google AI Ultra allowance reached",
+	"is not available on the Google AI Ultra plan",
 ]);
 
 const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// Generic provider load, HTTP status, and server-side transient failures.
 	"overloaded",
-	"\\bSelected model is at capacity\\. Please try a different model\\.",
-	"\\bslow_down\\b",
 	"server_busy",
 	"servers are currently busy",
 	"currently experiencing high demand",
+	"\\bSelected model is at capacity\\. Please try a different model\\.",
+	"\\bslow_down\\b",
+	"^model is at capacity\\b",
+	// A request that waited too long in the provider's queue, e.g. sference's "waited 73.4s in
+	// queue, reaching this model's admission ceiling of 60s; retry after the hinted delay".
+	"admission ceiling",
 	"rate.?limit",
 	"too many requests",
-	"429",
-	"500",
-	"502",
-	"503",
-	"504",
-	"520",
-	"524",
-	"service.?unavailable",
+	// formatBedrockError uses this prefix for ThrottlingException.
+	"^throttling error:",
+	// OpenAI 429 `slow_down` (Codex) and Alibaba Qwen throttle wording (#12240, #2952).
+	"rate increased too quickly",
+	// Status codes must not be part of a longer word or number, e.g. a request id or byte count (#11057).
+	// 520, 524 and 525 are Cloudflare's: an unknown error, a timeout, and a failed TLS
+	// handshake between Cloudflare and the provider's origin, usually while it restarts.
+	"(?<![a-z0-9])(?:429|500|502|503|504|520|524|525)(?![a-z0-9])",
+	// Also matches "The service is temporarily unavailable" (#10965).
+	"service.?(?:is.?)?(?:temporarily.?)?unavailable",
+	// Gateway wording such as "The provider is temporarily unavailable. Retry shortly." (#12227).
+	// "temporarily" is required: a plain "provider unavailable" is often a lasting routing error.
+	"provider.?(?:is.?)?temporarily.?unavailable",
 	"server.?error",
 	"internal.?error",
 
@@ -64,7 +87,22 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// "Provider returned error" responses (#2264) and gateway wording such as
 	// "The upstream provider returned an error" (#10842).
 	"provider.?returned.?(?:an.?)?error",
+	// Anthropic's internal error, which it sends as HTTP 500 before streaming and as an event
+	// without a status once the stream has started, e.g. {"type":"error","error":{"type":
+	// "api_error","message":"Unable to complete this request right now. Please try again."}}.
+	// Gateways that copy Anthropic's format use it for their own upstream failures as well.
+	'"type"\\s*:\\s*"api_error"',
 	"exceeded request buffer limit while retrying upstream",
+	// Gateway failure relaying the upstream response stream, sent as an OpenAI
+	// Responses `response.failed` event without an error code (#10920).
+	"unable to forward upstream",
+	// Other gateway upstream failures relayed as `response.failed` error codes (#10920).
+	"upstream.?request.?failed",
+	"upstream_stream_read_error",
+	"stream was interrupted",
+	"http/?2 stream failed",
+	// e.g. "upstream_error: upstream SSE stream failed" (#12605).
+	"upstream.?sse.?stream.?failed",
 
 	// Network, proxy, and fetch transport failures. This includes OpenAI Codex
 	// raw-fetch failures such as "upstream connect", "connection refused", and
@@ -73,15 +111,22 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"connection.?error",
 	"connection.?refused",
 	"connection.?lost",
+	// A gateway's mid-stream drop, e.g. "Connection closed." (#12064).
+	"connection.?closed",
 	"other side closed",
 	"fetch failed",
+	// node-fetch system errors, e.g. the Google ADC OAuth token refresh used by
+	// google-vertex. The reason is often empty (#10996).
+	"request to \\S+ failed, reason:",
 	"getaddrinfo",
+	// Bare Node socket error codes, e.g. "read ECONNRESET", "write EPIPE", or
+	// "connect ETIMEDOUT 1.2.3.4:443" when a transport reports only the code (#12128).
+	// The codes must not be part of a longer identifier.
+	"(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?![a-z0-9_])",
+	"connection reset by peer",
 	"ENOTFOUND",
 	"EAI_AGAIN",
 	"upstream.?connect",
-	// A local gateway (CLIProxyAPI) mid-restart refuses or drops the socket (smarty-dev#1856).
-	"ECONNREFUSED",
-	"ECONNRESET",
 	// CLIProxyAPI answers 400 while it reloads models after a restart (smarty-dev#1856).
 	// ponytail: a truly unknown model now retries the normal budget (~14 s) before it fails.
 	"unknown provider for model",
@@ -96,8 +141,29 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"websocket.?closed",
 	"websocket.?error",
 
-	// Bedrock/Smithy can throw an HTTP/2 no-response error (#3594).
+	// Premature endings are classified separately before these transport errors.
 	"http2 request did not get a response",
+	// An OpenAI-compatible stream that ended with `finish_reason: "error"`, which OpenRouter
+	// sends when its provider fails mid-stream; see `mapStopReason` in openai-completions.ts.
+	"provider finish_reason: error",
+	// Mistral's `finish_reason: "error"` for a transient server failure; see `mapChatStopReason`
+	// in mistral-conversations.ts (#10487).
+	"provider stopped with: error",
+	// Gemini's transient `MALFORMED_RESPONSE` stop on native google-generative-ai and google-vertex
+	// adapters (#12622).
+	"provider stopped with: malformed_response",
+	// OpenRouter: "Provider returned an empty response", and its wrapper for a provider that
+	// gave up, e.g. "Upstream error from Relace: The model stopped before completing the response."
+	"returned an empty response",
+	"stopped before completing the response",
+	// Magpie gateway relaying a dropped upstream Anthropic stream, e.g.
+	// "Claude Code's stream from Anthropic was cut short after the reply had begun" (#11879).
+	"cut short after the reply had begun",
+	// Gateway mid-stream failures relayed as SSE `event: error` frames without a
+	// status code, e.g. "The provider ended the response before it was complete." (#12227).
+	"ended the response before it was complete",
+	"connection to the provider was reset",
+	"reported a failure while generating the response",
 	// Node ERR_HTTP2_STREAM_CANCEL: the HTTP/2 session died before the request was
 	// sent, e.g. after the Bedrock SDK's 5-minute session timeout (#10379).
 	"pending stream has been canceled",
@@ -111,6 +177,8 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"you can retry your request",
 	"try your request again",
 	"please retry your request",
+	// recursive: "Unable to process request. Repeat the request later."
+	"repeat the request later",
 
 	// gRPC based providers (e.g. NVIDIA NIM)
 	"ResourceExhausted",
@@ -152,6 +220,8 @@ const PREMATURE_STREAM_ERROR_PATTERN = buildProviderErrorPattern([
 	"ended without",
 	"stream ended before message_stop",
 	"stream ended before a terminal response event",
+	// A fresh connection can restart an interrupted reasoning-only turn, never answer or tool output (#12124).
+	"websocket.?connection.?limit.?reached",
 	// CLIProxyAPI Responses streams (smarty-dev#3200).
 	"stream disconnected before completion",
 	"stream closed before response\\.completed",
@@ -161,7 +231,7 @@ const PREMATURE_STREAM_ERROR_PATTERN = buildProviderErrorPattern([
  * Regex patterns to detect context overflow errors from different providers.
  *
  * These patterns match error messages returned when the input exceeds
- * the model's context window.
+ * the model's context window or the provider's request byte-size limit.
  *
  * Provider-specific patterns (with example error messages):
  *
@@ -169,6 +239,7 @@ const PREMATURE_STREAM_ERROR_PATTERN = buildProviderErrorPattern([
  * - Anthropic: "413 {\"error\":{\"type\":\"request_too_large\",\"message\":\"Request exceeds the maximum size\"}}"
  * - OpenAI: "Your input exceeds the context window of this model"
  * - OpenAI/LiteLLM: "Requested token count exceeds the model's maximum context length of 131072 tokens"
+ * - LiteLLM pre-call check: "litellm.ContextWindowExceededError: ... Context Window exceeded for given call."
  * - OpenAI-compatible: "Input length (265330) exceeds model's maximum context length (262144)."
  * - Google: "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)"
  * - xAI: "This model's maximum prompt length is 131072 but the request contains 537812 tokens"
@@ -179,10 +250,12 @@ const PREMATURE_STREAM_ERROR_PATTERN = buildProviderErrorPattern([
  * - llama.cpp: "the request exceeds the available context size, try increasing it"
  * - LM Studio: "tokens to keep from the initial prompt is greater than the context length"
  * - GitHub Copilot: "prompt token count of X exceeds the limit of Y"
+ * - GitHub Copilot: 'github-copilot API error (413): {"message":"failed to parse request","code":""}'
  * - MiniMax: "invalid params, context window exceeds limit"
  * - Kimi For Coding: "Your request exceeded model token limit: X (requested: Y)"
  * - DS4: "Prompt has X tokens, but the configured context size is Y tokens"
  * - Cerebras: "400/413 status code (no body)"
+ * - OpenCode Go: '400: {..."message":"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes ..."}'
  * - Mistral: "Prompt contains X tokens ... too large for model with Y maximum context length"
  * - z.ai: `{"code":"1261","message":"Prompt too long"}`, `{"code":"1261","message":"Prompt exceeds max length"}` (CN endpoint), or silent overflow via usage.input > contextWindow
  * - Xiaomi MiMo: Truncates input to fill contextWindow exactly, then returns finish_reason "length"
@@ -194,10 +267,12 @@ const PREMATURE_STREAM_ERROR_PATTERN = buildProviderErrorPattern([
 export const OVERFLOW_PATTERNS = [
 	/prompt (?:is )?too long/i, // Anthropic and z.ai token overflow
 	/prompt exceeds max length/i, // z.ai CN endpoint token overflow
-	/request_too_large/i, // Anthropic request byte-size overflow (HTTP 413)
+	/(?<![a-z0-9_])request_too_large(?![a-z0-9_])/i, // Anthropic request byte-size error code, not a longer identifier
+	/decoded body exceeds \d+ bytes/i, // OpenCode Go request byte-size limit, sent as HTTP 400
 	/input is too long for requested model/i, // Amazon Bedrock
 	/exceeds the context window/i, // OpenAI (Completions & Responses API)
 	/exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))/i, // OpenAI-compatible proxies (LiteLLM)
+	/context window exceeded/i, // LiteLLM pre-call check (ContextWindowExceededError)
 	/input token count.*exceeds the maximum/i, // Google (Gemini)
 	/maximum prompt length is \d+/i, // xAI (Grok)
 	/reduce the length of the messages/i, // Groq
@@ -217,6 +292,9 @@ export const OVERFLOW_PATTERNS = [
 	/context[_ ]length[_ ]exceeded/i, // Generic fallback
 	/too many tokens/i, // Generic fallback
 	/token limit exceeded/i, // Generic fallback
+	// HTTP 413 means request-size overflow regardless of provider or body text.
+	// Match raw SDK errors and formatProviderError's prefix, not a status mentioned in the body.
+	/^(?:[\w -]+ API error \(413\):|413(?:\s|:|$))/i,
 ];
 
 const CEREBRAS_BODYLESS_OVERFLOW_PATTERN = /^4(?:00|13)\s*(?:status code)?\s*\(no body\)/i;
@@ -238,15 +316,16 @@ const NON_OVERFLOW_PATTERNS = [
 
 /** Text-only context-overflow check; the throttling and rate-limit exclusions take precedence. */
 function isOverflowText(text: string, status: number | undefined, provider: string | undefined): boolean {
+	if (status === 413) return true;
 	if (NON_OVERFLOW_PATTERNS.some((pattern) => pattern.test(text))) return false;
 	if (OVERFLOW_PATTERNS.some((pattern) => pattern.test(text))) return true;
 	if (provider !== "cerebras") return false;
 	// Cerebras answers an oversized request with a bodyless 400/413.
-	return CEREBRAS_BODYLESS_OVERFLOW_PATTERN.test(text) || ((status === 400 || status === 413) && text.trim() === "");
+	return CEREBRAS_BODYLESS_OVERFLOW_PATTERN.test(text) || (status === 400 && text.trim() === "");
 }
 
 /** HTTP statuses that the retryable text patterns already accept as transient. */
-const RETRYABLE_STATUSES: ReadonlySet<number> = new Set([429, 500, 502, 503, 504, 520, 524]);
+const RETRYABLE_STATUSES: ReadonlySet<number> = new Set([429, 500, 502, 503, 504, 520, 524, 525]);
 
 /** Original failure fields. They are read for classification only and never published. */
 export interface ProviderFailureInput {

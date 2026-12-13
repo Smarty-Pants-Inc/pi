@@ -11,6 +11,19 @@
     "lastChangelogVersion": {
       "type": "string"
     },
+    "radiusIntroShown": {
+      "type": "boolean",
+      "description": "The Pi to Radius startup animation has played; remove to play it again."
+    },
+    "extensionChangelogVersions": {
+      "type": "object",
+      "patternProperties": {
+        "^.*$": {
+          "type": "string"
+        }
+      },
+      "description": "Last seen changelog version per extension package."
+    },
     "defaultProvider": {
       "type": "string"
     },
@@ -48,6 +61,24 @@
           "const": "websocket-cached"
         }
       ],
+      "default": "auto"
+    },
+    "sessionShareDestination": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "type": "string",
+          "const": "gist"
+        },
+        {
+          "type": "string",
+          "const": "radius"
+        }
+      ],
+      "description": "Destination used by /share. \"auto\" uses Radius when authenticated and otherwise creates a GitHub gist.",
       "default": "auto"
     },
     "steeringMode": {
@@ -212,11 +243,6 @@
       "type": "boolean",
       "default": false
     },
-    "showCacheMissNotices": {
-      "type": "boolean",
-      "description": "Show cache cost and provider recovery notices.",
-      "default": false
-    },
     "externalEditor": {
       "type": "string",
       "description": "Command for Ctrl+G external editor; takes precedence over VISUAL and EDITOR."
@@ -267,15 +293,18 @@
       },
       "description": "Command used for npm package lookup and installation, in argv form such as [\"mise\", \"exec\", \"node@20\", \"--\", \"npm\"]."
     },
+    "selfUpdateCommand": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "description": "Command `pi update` runs to update Pi itself, in argv form such as [\"mise\", \"use\", \"-g\", \"npm:{packageName}@{version}\"]. Placeholders: {packageName}, {version}, {installSpec}. PI_SELF_UPDATE_COMMAND takes precedence. Global setting only."
+    },
     "collapseChangelog": {
       "type": "boolean",
       "description": "Show the condensed changelog after update; use /changelog for the full changelog.",
       "default": false
-    },
-    "enableInstallTelemetry": {
-      "type": "boolean",
-      "description": "Send an anonymous version and update ping after changelog-detected updates.",
-      "default": true
     },
     "enableAnalytics": {
       "type": "boolean",
@@ -626,6 +655,10 @@
             }
           ],
           "default": "streaming"
+        },
+        "showLinkUrls": {
+          "type": "boolean",
+          "default": false
         }
       }
     },
@@ -635,6 +668,31 @@
         "anthropicExtraUsage": {
           "type": "boolean",
           "default": true
+        }
+      }
+    },
+    "notices": {
+      "type": "object",
+      "properties": {
+        "cacheMisses": {
+          "type": "boolean",
+          "description": "Show a notice when a response re-bills a significant part of the prompt cache.",
+          "default": false
+        },
+        "cacheWarming": {
+          "type": "boolean",
+          "description": "Show the cost of cache warming requests.",
+          "default": false
+        },
+        "compactionCosts": {
+          "type": "boolean",
+          "description": "Show the cost of compactions and branch summaries.",
+          "default": false
+        },
+        "reasoningDrops": {
+          "type": "boolean",
+          "description": "Show a notice when a provider drops reasoning items from a request.",
+          "default": false
         }
       }
     },
@@ -659,7 +717,7 @@
           "type": "number",
           "minimum": 0,
           "description": "Estimated tokens available for inline codemode tool declarations.",
-          "default": 3000
+          "default": 0
         }
       }
     },
@@ -700,7 +758,7 @@
         }
       ],
       "description": "Cache-warming profile. \"idle\" also warms between agent runs. Project settings override global settings.",
-      "default": "streaming"
+      "default": "idle"
     },
     "websocketConnectTimeoutMs": {
       "anyOf": [
@@ -795,6 +853,11 @@
     "websockets": {
       "type": "boolean",
       "description": "Legacy setting migrated to transport.",
+      "deprecated": true
+    },
+    "showCacheMissNotices": {
+      "type": "boolean",
+      "description": "Legacy setting migrated to notices.",
       "deprecated": true
     }
   },

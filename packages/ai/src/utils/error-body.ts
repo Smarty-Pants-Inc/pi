@@ -18,6 +18,9 @@ import type { AssistantRecovery } from "../types.ts";
 import { ProviderRequestLimitError } from "./provider-retry.ts";
 import { classifyProviderFailure, validHttpStatus } from "./recovery.ts";
 import { RequestTooLargeError } from "./request-size.ts";
+import { ownedSlice } from "./text.ts";
+
+export const MAX_PROVIDER_ERROR_BODY_CHARS = 4000;
 
 /** Owned values of a provider error: nothing in it is provider text. */
 export interface NormalizedProviderError {
@@ -71,7 +74,7 @@ export function normalizeProviderError(
 	if (status !== undefined) return { status, recovery };
 	// ponytail: label-based masking stays on local text until the universal owned rendering (next slice).
 	return isLocalError(error)
-		? { recovery, localMessage: redactOAuthDiagnostic(error.message, secrets) }
+		? { recovery, localMessage: redactOAuthDiagnostic(withCauseDetail(error), secrets) }
 		: { recovery };
 }
 
@@ -102,6 +105,32 @@ export class ProviderDataError extends Error {
 /** A closed provider label for owned text: the configured id only when it is a plain slug, else `provider`. */
 export function providerLabel(provider: string): string {
 	return /^[a-z0-9-]{1,40}$/.test(provider) ? provider : "provider";
+}
+
+const MAX_CAUSE_DEPTH = 5;
+
+/**
+ * Connection-level failures carry no status or body, and SDKs replace the
+ * reason with a generic message (`openai`: `"Connection error."`). The real
+ * reason sits in the `cause` chain, often two levels deep (undici's
+ * `"fetch failed"` wraps `connect ECONNREFUSED ...`). Append the deepest
+ * cause so callers that surface only the message keep the reason.
+ */
+export function withCauseDetail(error: Error): string {
+	let deepest: Error | undefined;
+	let current: unknown = error.cause;
+	for (let depth = 0; depth < MAX_CAUSE_DEPTH && isLocalError(current); depth++) {
+		deepest = current;
+		current = current.cause;
+	}
+	if (!deepest) return error.message;
+	let detail = (deepest.message || deepest.name).trim();
+	const code = (deepest as Error & { code?: unknown }).code;
+	if ((typeof code === "string" || typeof code === "number") && !detail.includes(String(code))) {
+		detail = detail ? `${detail} (${code})` : String(code);
+	}
+	if (!detail || error.message.includes(detail)) return error.message;
+	return error.message ? `${error.message}: ${detail}` : detail;
 }
 
 /**
@@ -299,6 +328,11 @@ export function smartyThrottleRetryAfterSeconds(error: unknown): number | undefi
 	if (!retryAfter || !/^\d+$/.test(retryAfter)) return undefined;
 	const seconds = Number(retryAfter);
 	return seconds <= 30 ? seconds : undefined;
+}
+
+export function truncateErrorText(text: string, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	return `${ownedSlice(text, 0, maxChars)}... [truncated ${text.length - maxChars} chars]`;
 }
 
 export function safeJsonStringify(value: unknown): string {

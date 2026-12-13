@@ -262,7 +262,9 @@ describe("native tool batch settlement", () => {
 				return { content: [{ type: "text", text: "sibling completed" }], details: undefined };
 			},
 		};
-		const nativeTool = native === "write" ? createWriteTool(process.cwd()) : createEditTool(process.cwd());
+		const nativeTool = (
+			native === "write" ? createWriteTool(process.cwd()) : createEditTool(process.cwd())
+		) as AgentTool;
 		const harness = await createHarness({
 			persistSession: true,
 			// Default built-ins are SEQUENTIAL. Parallel cases explicitly override metadata only;
@@ -537,7 +539,10 @@ describe("native tool batch settlement", () => {
 		const editTool = createEditTool(process.cwd());
 		const writeExecute = vi.spyOn(writeTool, "execute");
 		const editExecute = vi.spyOn(editTool, "execute");
-		const harness = await createHarness({ persistSession: true, tools: [writeTool, editTool] });
+		const harness = await createHarness({
+			persistSession: true,
+			tools: [writeTool as AgentTool, editTool as AgentTool],
+		});
 		harnesses.push(harness);
 		harness.session.setAutoRetryEnabled(false);
 		harness.session.setAutoCompactionEnabled(false);

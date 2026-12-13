@@ -17,6 +17,8 @@ export interface VmStartData {
 	/** `jsName` is the identifier the script uses; `description` is listed in `ALL_TOOLS`. */
 	tools: { name: string; jsName: string; description: string }[];
 	globals: { name: string; spread: boolean }[];
+	/** Namespaces whose tools may arrive while the script runs: their undeclared members call by name. */
+	pendingNamespaces: string[];
 	memoryLimitBytes: number | undefined;
 	/** Bridge budgets the worker checks before it posts each message. */
 	limits: CodemodeLimits;

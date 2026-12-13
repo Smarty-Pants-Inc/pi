@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { stream, streamSimple } from "../src/compat.ts";
+import { fauxAssistantMessage } from "../src/providers/faux.ts";
 import type { Api, Context, Model, SimpleStreamOptions, StreamOptions, ThinkingLevel } from "../src/types.ts";
 
 type DirectSamplingOptions = StreamOptions & {
@@ -76,10 +77,14 @@ async function capturePayload(model: Model<Api>, options?: DirectSamplingOptions
 	return capturedPayload;
 }
 
-async function captureSimplePayload(model: Model<Api>, options?: SimpleStreamOptions): Promise<SamplingPayload> {
+async function captureSimplePayload(
+	model: Model<Api>,
+	options?: SimpleStreamOptions,
+	context = makeContext(),
+): Promise<SamplingPayload> {
 	let capturedPayload: SamplingPayload | undefined;
 
-	await streamSimple(model, makeContext(), {
+	await streamSimple(model, context, {
 		...options,
 		...capturingOptions((payload) => {
 			capturedPayload = payload;
@@ -97,6 +102,20 @@ describe("Responses output limits", () => {
 	it.each(["openai-responses", "azure-openai-responses"] as const)(
 		"omits a starved estimate but keeps an explicit budget for %s",
 		async (api) => {
+			// pi#354: a 15% reserve on this measured input would cut the output budget to 95,731.
+			const large = makeModel(api, undefined, {
+				provider: "cliproxyapi",
+				id: "gpt-6.3-astra",
+				contextWindow: 1_050_000,
+				maxTokens: 128_000,
+			});
+			const previous = fauxAssistantMessage("ready");
+			previous.usage = { ...previous.usage, input: 829_799, totalTokens: 829_799 };
+			expect(await captureSimplePayload(large, undefined, { messages: [previous] })).toHaveProperty(
+				"max_output_tokens",
+				128_000,
+			);
+
 			// The safety margin alone fills this window, even for a short prompt.
 			const model = makeModel(api, undefined, { contextWindow: 4096, maxTokens: 2048 });
 			expect(await captureSimplePayload(model)).not.toHaveProperty("max_output_tokens");

@@ -155,3 +155,20 @@ describe("crash notice bookkeeping (smarty-dev#5271)", () => {
 		}
 	});
 });
+
+describe("crash log records", () => {
+	test("keeps the kind so the next start can tell a lost terminal from a crash (#12317)", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-crash-log-"));
+		try {
+			const path = join(dir, "crashes.json");
+			const error = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+
+			recordCrash({ kind: "terminal_lost", error, cwd: dir }, path);
+
+			expect(takeUnnotifiedCrash(path)).toMatchObject({ kind: "terminal_lost", message: "write EPIPE" });
+			expect(takeUnnotifiedCrash(path)).toBeUndefined();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});

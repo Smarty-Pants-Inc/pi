@@ -126,6 +126,7 @@ function setup(
 		compactionQueuedMessages: [],
 		chatContainer: new Container(),
 		pendingMessagesContainer: new Container(),
+		pendingBashComponents: [],
 		clearStatusIndicator: vi.fn(),
 		editorRevision: 0,
 		isBashMode: false,

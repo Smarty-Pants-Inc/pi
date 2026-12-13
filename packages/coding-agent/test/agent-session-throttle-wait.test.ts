@@ -81,7 +81,7 @@ const serverError = () => assistant({ stopReason: "error", errorMessage: "500 in
 const overflow = () =>
 	assistant({
 		provider: "anthropic",
-		model: "claude-sonnet-4-5",
+		model: "claude-sonnet-4-6",
 		stopReason: "error",
 		errorMessage: "prompt is too long",
 	});
@@ -109,7 +109,7 @@ describe("AgentSession throttled limit wait", () => {
 		const requests = { count: 0 };
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model: getModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: "Test", tools: [] },
+			initialState: { model: getModel("anthropic", "claude-sonnet-4-6")!, systemPrompt: "Test", tools: [] },
 			streamFn: () => {
 				const reply = replies[Math.min(requests.count, replies.length - 1)]();
 				requests.count++;

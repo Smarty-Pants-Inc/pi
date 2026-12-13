@@ -1,4 +1,4 @@
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 
 /** Result of a fallible operation. Expected failures are returned instead of thrown. */
 export type Result<TValue, TError> = { ok: true; value: TValue } | { ok: false; error: TError };
@@ -117,14 +117,17 @@ export interface WatchTarget {
 }
 
 /**
- * What changed:
+ * What changed, tagged by `kind`:
  * - `paths`: something at or below each path may have changed (a directory path covers its whole subtree). Calls may be
  *   spurious; a change is never missed while the watcher is healthy.
  * - `overflow`: coverage was uncertain for a while (lost events, reconnect); rescan everything that is watched.
- * - `error`: the watcher stopped, for example because the watched tree grew past the environment's limit; no calls
- *   follow.
+ * - `failed`: the watcher stopped with `error`, for example because the watched tree grew past the environment's limit;
+ *   no calls follow.
  */
-export type WatchChange = { paths: string[] } | { overflow: true } | { error: FileError };
+export type FileChange =
+	| { readonly kind: "paths"; readonly paths: string[] }
+	| { readonly kind: "overflow" }
+	| { readonly kind: "failed"; readonly error: FileError };
 
 export interface FileWatcher {
 	/**
@@ -134,7 +137,7 @@ export interface FileWatcher {
 	 */
 	readonly mode: "native" | "polling";
 	/** Stop watching; no `onChange` call starts after this resolves. Idempotent. */
-	close(context: Context): Promise<void>;
+	stop(context: Context): Promise<void>;
 }
 
 /** Where lines of a file are, as `BinaryReader.scanLines` found them. */
@@ -205,6 +208,62 @@ export interface FileListing {
 	truncated: boolean;
 }
 
+/** What `FileSystem.openFileSearch` searches. */
+export interface FileSearchOptions {
+	/** As `ListFilesOptions.gitignore`; default true. Hidden entries are always searched. */
+	gitignore?: boolean;
+	/** Names of entries to skip with everything below them. */
+	exclude?: readonly string[];
+	/**
+	 * Names of directories that are listed but read only once a query names them (`node_modules/`), such as
+	 * dependencies and caches; `*.ext` matches a suffix (`*.app`). Directories the system hides by a flag (macOS's
+	 * `~/Library`) are deferred too.
+	 */
+	defer?: readonly string[];
+	/** Most entries the search holds; default 500 000. The walk reads shallow and visible directories first. */
+	maxEntries?: number;
+}
+
+/** One match of a `FileSearch` query. */
+export interface FileSearchMatch {
+	/** Relative to the searched directory, with `/` separators on every system. */
+	path: string;
+	/** A symbolic link is not followed and counts as a file. */
+	dir: boolean;
+	/** UTF-16 offsets into `path` of the characters the query matched, ascending, for highlighting; absent for none. */
+	marks?: number[];
+}
+
+export interface FileSearchResult {
+	/** Best first. */
+	matches: FileSearchMatch[];
+	/** Entries the search holds so far. */
+	scanned: number;
+	/** The walk is over: later queries see no more entries. */
+	complete: boolean;
+	/** `maxEntries` ended the walk. */
+	truncated: boolean;
+}
+
+/**
+ * A fuzzy search below a directory (see `FileSystem.openFileSearch`): its walk runs in the background until it
+ * completes or the search is closed; each query ranks what it found so far.
+ */
+export interface FileSearch {
+	/**
+	 * The best `limit` (default 20) entries for `text`: fzf-like matching of the path, files whose name matches first,
+	 * then the best directory named exactly `text` above them. A `text` naming a directory before its last `/`
+	 * (`src/ma`) is matched below that directory, whose part of the tree the walk then reads first; an empty rest lists
+	 * the directory's own entries, directories first. Space-separated words and fzf's `'`, `^`, `$` and `!` apply.
+	 */
+	query(
+		text: string,
+		options: { limit?: number } | undefined,
+		context: Context,
+	): Promise<Result<FileSearchResult, FileError>>;
+	close(context: Context): Promise<void>;
+}
+
 /** Portable filesystem capability. Operations return failures rather than throwing. */
 export interface FileSystem {
 	/**
@@ -239,6 +298,17 @@ export interface FileSystem {
 	truncateFile(path: string, size: number, context: Context): Promise<Result<void, FileError>>;
 	/** Flush file contents and metadata needed to retrieve them from an open file handle. */
 	flushFile(path: string, context: Context): Promise<Result<void, FileError>>;
+	/**
+	 * Flush a directory's list of names to disk: files created, renamed or removed in it, and directories created in
+	 * it, survive a power loss or an OS crash once this returns. This directory only, not its parents: a directory's
+	 * own name lives in its parent, so a caller that created directories flushes each new one's parent too.
+	 * `createDir` flushes nothing. A path that is no directory fails with `not_directory`.
+	 *
+	 * POSIX: the directory is opened read-only (with `O_DIRECTORY`) and fsynced. Windows: it is opened with write
+	 * access (Windows flushes a handle only so) and flushed with `FlushFileBuffers`; CI showed this succeeds on NTFS,
+	 * but no test there can show that a rename then survives a power loss.
+	 */
+	flushDir(path: string, context: Context): Promise<Result<void, FileError>>;
 	renameFile(sourcePath: string, destinationPath: string, context: Context): Promise<Result<void, FileError>>;
 	fileInfo(path: string, context: Context): Promise<Result<FileInfo, FileError>>;
 	listDir(path: string, context: Context): Promise<Result<FileInfo[], FileError>>;
@@ -253,15 +323,24 @@ export interface FileSystem {
 		options: ListFilesOptions | undefined,
 		context: Context,
 	): Promise<Result<FileListing, FileError>>;
+	/**
+	 * Optional: a fuzzy search for files and directories below a directory, for completion. Fails with `not_supported`
+	 * when the environment cannot search right now (an older remote daemon).
+	 */
+	openFileSearch?(
+		path: string,
+		options: FileSearchOptions | undefined,
+		context: Context,
+	): Promise<Result<FileSearch, FileError>>;
 	openDirReader(path: string, context: Context): Promise<Result<DirReader, FileError>>;
 	/**
 	 * Report changes to files and directories, for hosts that load resources from the environment. When the returned
 	 * watcher exists, coverage is established: a host that watches before it loads cannot miss a change made during the
-	 * load. See `WatchChange` for what is reported and `FileWatcher.mode` for how reliably.
+	 * load. See `FileChange` for what is reported and `FileWatcher.mode` for how reliably.
 	 */
 	watch(
 		targets: readonly WatchTarget[],
-		onChange: (change: WatchChange) => void,
+		onChange: (change: FileChange) => void,
 		context: Context,
 	): Promise<Result<FileWatcher, FileError>>;
 	canonicalPath(path: string, context: Context): Promise<Result<string, FileError>>;
@@ -334,6 +413,7 @@ export interface ShellOutputWindow {
  * Output an environment omitted, measured on the decoded text `onOutput` would have received: every U+FFFD counts as
  * three bytes, and no sanitizing is applied.
  */
+/** The shape of `OutputSkip` from `@earendil-works/chord/output`, which `OutputBuffer.push()` accepts. */
 export interface ShellOutputSkip {
 	/** UTF-8 byte length of the omitted text. */
 	bytes: number;

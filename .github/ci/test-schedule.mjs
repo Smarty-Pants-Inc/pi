@@ -17,12 +17,13 @@ const add = (cwd, command, argv) => commands.push({ cwd, command, argv });
 const vitest = resolve(root, "node_modules/vitest/vitest.mjs");
 
 if (runner === "vitest") {
-	const prefix = `${slash(relative(root, process.cwd()))}/`;
+	const prefix = process.cwd() === root ? "" : `${slash(relative(root, process.cwd()))}/`;
 	const files = [...nightly].filter((file) => file.startsWith(prefix) && file.endsWith(".test.ts"));
 	if (schedule === "nightly") {
 		if (files.length) add(process.cwd(), process.execPath, [vitest, "--run", ...files.map((file) => file.slice(prefix.length)), ...args]);
 	} else {
-		add(process.cwd(), process.execPath, [vitest, "--run", ...files.flatMap((file) => ["--exclude", file.slice(prefix.length)]), ...args]);
+		// In a root run Vitest resolves each exclusion from the individual project's root.
+		add(process.cwd(), process.execPath, [vitest, "--run", ...files.flatMap((file) => ["--exclude", slash(resolve(root, file))]), ...args]);
 	}
 } else if (runner === "node-test") {
 	const divider = args.indexOf("--");

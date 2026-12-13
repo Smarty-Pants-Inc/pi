@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { SessionImportFileNotFoundError } from "../src/core/agent-session-runtime.ts";
-import { MissingSessionCwdError } from "../src/core/session-cwd.ts";
+import { type MissingSessionCwdChoice, MissingSessionCwdError } from "../src/core/session-cwd.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 
 type PathCommand = "/export" | "/import";
@@ -24,7 +24,7 @@ type ImportCommandContext = {
 	handleRuntimeSessionChange: () => Promise<void>;
 	renderCurrentSessionState: () => void;
 	handleFatalRuntimeError: (prefix: string, error: unknown) => Promise<never>;
-	promptForMissingSessionCwd: (error: unknown) => Promise<string | undefined>;
+	promptForMissingSessionCwd: (error: unknown) => Promise<MissingSessionCwdChoice | undefined>;
 	getPathCommandArgument: (text: string, command: PathCommand) => string | undefined;
 };
 
@@ -170,8 +170,7 @@ describe("InteractiveMode /import missing-cwd retry cancellation", () => {
 			const shutdown = new AbortController();
 			const reason = new Error("SESSION_SHUTDOWN");
 			const importFromJsonl = vi.fn(async (_path: string, cwd?: string) => {
-				if (cwd === undefined)
-					throw new MissingSessionCwdError({ sessionCwd: "/gone", fallbackCwd: "/here" } as never);
+				if (cwd === undefined) throw new MissingSessionCwdError({ sessionCwd: "/gone", fallbackCwd: "/here" });
 				shutdown.abort(reason);
 				throw reason;
 			});
@@ -182,6 +181,8 @@ describe("InteractiveMode /import missing-cwd retry cancellation", () => {
 			const context = Object.create(
 				InteractiveMode.prototype,
 				Object.getOwnPropertyDescriptors({
+					options: {},
+					ui: { terminal: {} },
 					defaultEditor: {} as { onSubmit?: (text: string) => Promise<void> },
 					editor: { setText: vi.fn(), addToHistory: vi.fn() },
 					runtimeHost: { inputsFenced: false, importFromJsonl },
@@ -195,7 +196,7 @@ describe("InteractiveMode /import missing-cwd retry cancellation", () => {
 					showStatus: vi.fn(),
 					showExtensionConfirm: vi.fn(async () => true),
 					promptForMissingSessionCwd: vi.fn(async () => {
-						if (held === "retry") return "/here";
+						if (held === "retry") return "continue";
 						shutdown.abort(reason);
 						throw reason;
 					}),
@@ -209,6 +210,8 @@ describe("InteractiveMode /import missing-cwd retry cancellation", () => {
 				new Promise((resolve) => setTimeout(() => resolve("hung"), 1000)),
 			]);
 			expect(settled).toBe("settled");
+			expect(shutdown.signal.reason).toBe(reason);
+			if (held === "retry") expect(importFromJsonl).toHaveBeenLastCalledWith("/tmp/session.jsonl", "/here");
 			expect(handleFatalRuntimeError).not.toHaveBeenCalled();
 			expect(uncaughtCrash).not.toHaveBeenCalled();
 		},

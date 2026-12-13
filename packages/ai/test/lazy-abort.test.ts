@@ -24,6 +24,7 @@ it("keeps a setup failure observed before abort while terminal publication is pe
 		async () => {
 			throw new Error("real setup failure");
 		},
+		undefined,
 		controller.signal,
 	);
 	// The setup rejection continuation runs first; publication's outer catch runs
@@ -43,6 +44,7 @@ it("keeps a lazy setup rejection settled before a synchronous abort", async () =
 		async () => {
 			throw new Error("real setup failure settled before abort");
 		},
+		undefined,
 		controller.signal,
 	);
 	controller.abort();
@@ -62,6 +64,7 @@ it.each(["throw", "reject"] as const)("keeps a setup %s when abort uses the same
 			if (settlement === "throw") throw failure;
 			return Promise.reject(failure);
 		},
+		undefined,
 		controller.signal,
 	);
 	controller.abort(failure);
@@ -87,7 +90,7 @@ it("keeps an inner result rejection when abort uses the same error", async () =>
 			return innerResult.promise;
 		},
 	};
-	const response = lazyStream(model, async () => inner, controller.signal);
+	const response = lazyStream(model, async () => inner, undefined, controller.signal);
 	await observed.promise;
 	innerResult.reject(failure);
 	controller.abort(failure);
@@ -121,7 +124,7 @@ it("keeps an already-completed lazy inner stream across a synchronous abort", as
 		timestamp: Date.now(),
 	};
 	inner.push({ type: "done", reason: "stop", message });
-	const response = lazyStream(model, async () => inner, controller.signal);
+	const response = lazyStream(model, async () => inner, undefined, controller.signal);
 	controller.abort();
 	expect(await response.result()).toMatchObject({ stopReason: "stop", content: message.content });
 	const events = [];
@@ -132,7 +135,7 @@ it("keeps an already-completed lazy inner stream across a synchronous abort", as
 it("keeps a setup rejection caused by abort classified as aborted", async () => {
 	const controller = new AbortController();
 	const setup = Promise.withResolvers<ReturnType<typeof createAssistantMessageEventStream>>();
-	const response = lazyStream(model, () => setup.promise, controller.signal);
+	const response = lazyStream(model, () => setup.promise, undefined, controller.signal);
 	controller.abort();
 	setup.reject(new Error("setup failed after abort"));
 	expect(await response.result()).toMatchObject({

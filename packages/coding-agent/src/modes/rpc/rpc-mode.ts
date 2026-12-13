@@ -36,6 +36,7 @@ import {
 } from "../../core/received-input.ts";
 import { raceWithAbortSignal } from "../../utils/abort.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
+import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
 import { toJsonEvent } from "../json-event.ts";
 import { writeRetryNotice } from "../retry-notice.ts";
@@ -193,10 +194,13 @@ export async function runRpcMode(
 	let inputEnded = false;
 	const issuedBranchPageCursors = new Map<string, IssuedBranchPageCursor>();
 
-	// Shutdown request flag
+	// Extension shutdown requests (ctx.shutdown()) wait until input is attached, no command is
+	// being handled, and the session is idle. See checkShutdownRequested().
 	let shutdownRequested = false;
 	let shutdownPromise: Promise<never> | undefined;
 	const signalCleanupHandlers: Array<() => void> = [];
+	// SIGTERM/SIGHUP received so far. Only a repeated signal forces exit during shutdown.
+	let signalCount = 0;
 
 	/** Helper for dialog methods with signal/timeout support */
 	function createDialogPromise<T>(
@@ -441,6 +445,8 @@ export async function runRpcMode(
 
 	runtimeHost.setRebindSession(async (receiving) => {
 		await rebindSession(receiving);
+		// stderr, never stdout: stdout carries the RPC protocol.
+		writeDiagnosticsToStderr(runtimeHost.takeUnreportedDiagnostics());
 	});
 	runtimeHost.setLifecycleCompleteHandler(() => {
 		void checkShutdownRequested().catch(() => requestShutdown(1));
@@ -459,6 +465,8 @@ export async function runRpcMode(
 		const boundSession = receiving;
 		boundSession.stopMessageEntryIdCapture();
 		issuedBranchPageCursors.clear();
+		// Subscribe before binding so session_start events reach the client with their entry IDs.
+		subscribeToSession(boundSession);
 		await boundSession.bindExtensions({
 			uiContext: createExtensionUIContext(),
 			mode: "rpc",
@@ -496,7 +504,9 @@ export async function runRpcMode(
 				output({ type: "extension_error", extensionPath: err.extensionPath, event: err.event, error: err.error });
 			},
 		});
+	};
 
+	const subscribeToSession = (boundSession: AgentSession) => {
 		if (runtimeHost.session !== boundSession || boundSession.shutdownSignal.aborted) return;
 		boundSession.startMessageEntryIdCapture();
 		unsubscribe = boundSession.subscribe((event) => {
@@ -537,15 +547,17 @@ export async function runRpcMode(
 	};
 
 	const registerSignalHandlers = (): void => {
-		const signals: NodeJS.Signals[] = ["SIGTERM"];
-		if (process.platform !== "win32") {
-			signals.push("SIGHUP");
-		}
+		const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
 
 		for (const signal of signals) {
+			const exitCode = signal === "SIGHUP" ? 129 : 143;
+			// Handlers stay registered until exit: without one, a signal during shutdown would kill
+			// the process before dispose() finishes (for example a pending MCP token refresh).
 			const handler = () => {
+				signalCount++;
 				killTrackedDetachedChildren();
-				requestShutdown(signal === "SIGHUP" ? 129 : 143);
+				if (!shutdownPromise) requestShutdown(exitCode);
+				else if (signalCount > 1) process.exit(exitCode);
 			};
 			process.on(signal, handler);
 			signalCleanupHandlers.push(() => process.off(signal, handler));
@@ -625,7 +637,6 @@ export async function runRpcMode(
 			case "new_session": {
 				const options = command.parentSession ? { parentSession: command.parentSession } : undefined;
 				const result = await runtimeHost.newSession(options);
-
 				return success(id, "new_session", result);
 			}
 
@@ -811,13 +822,11 @@ export async function runRpcMode(
 
 			case "switch_session": {
 				const result = await runtimeHost.switchSession(command.sessionPath);
-
 				return success(id, "switch_session", result);
 			}
 
 			case "fork": {
 				const result = await runtimeHost.fork(command.entryId);
-
 				return success(id, "fork", { text: result.selectedText, cancelled: result.cancelled });
 			}
 
@@ -827,7 +836,6 @@ export async function runRpcMode(
 					return error(id, "clone", "Cannot clone session: no current entry selected");
 				}
 				const result = await runtimeHost.fork(leafId, { position: "at" });
-
 				return success(id, "clone", { cancelled: result.cancelled });
 			}
 
@@ -1076,10 +1084,6 @@ export async function runRpcMode(
 		}
 	};
 
-	/**
-	 * Check if shutdown was requested and perform shutdown if so.
-	 * Called after handling each command when waiting for the next command.
-	 */
 	let detachInput = () => {};
 
 	// Read input before session_start handlers can await extension UI. Ordinary
@@ -1194,9 +1198,6 @@ export async function runRpcMode(
 				} satisfies RpcFatalErrorResponse);
 				exitCode = 1;
 			}
-			for (const cleanup of signalCleanupHandlers) {
-				cleanup();
-			}
 			session.stopMessageEntryIdCapture();
 			unsubscribe?.();
 			unsubscribeBackpressure?.();
@@ -1212,6 +1213,9 @@ export async function runRpcMode(
 				console.error("RPC output delivery incomplete: terminal drainage exceeded 1000 ms");
 				if (exitCode === 0) exitCode = 1;
 			}
+			// A shell may have started after the abort; on Windows, wait for taskkill before exiting.
+			killTrackedDetachedChildren();
+			for (const cleanup of signalCleanupHandlers) cleanup();
 			return process.exit(exitCode);
 		})();
 		return shutdownPromise;
@@ -1227,16 +1231,25 @@ export async function runRpcMode(
 	async function checkShutdownRequested(): Promise<void> {
 		if (
 			!shutdownRequested ||
+			shutdownPromise ||
 			!extensionBindingsComplete ||
 			!session.isIdle ||
 			session.isSettling ||
 			runtimeHost.inputsFenced
 		)
 			return;
-		// Let completing commands publish their one response, but never join held
-		// dispatch before shutdown starts its cancellation and bounded command deadline.
+		// Give a finishing extension command its response before disposal. A command can itself
+		// request shutdown and then hang, so never wait indefinitely for it or for a stalled reader.
 		await new Promise<void>((resolve) => setImmediate(resolve));
-		if (!session.isIdle || session.isSettling || runtimeHost.inputsFenced) return;
+		if (pendingOperations.size > 0) {
+			const deadline = AbortSignal.timeout(TERMINAL_COMMAND_JOIN_MS);
+			try {
+				await raceWithAbortSignal(Promise.allSettled(pendingOperations.keys()), deadline);
+			} catch (cause) {
+				if (cause !== deadline.reason) throw cause;
+			}
+		}
+		if (shutdownPromise || !session.isIdle || session.isSettling || runtimeHost.inputsFenced) return;
 		await shutdown();
 	}
 

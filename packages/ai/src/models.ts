@@ -21,6 +21,7 @@ import type {
 	ProviderAuth,
 } from "./auth/types.ts";
 import { InMemoryModelsStore, type ModelsStore, type ModelsStoreEntry } from "./models-store.ts";
+import { observeModelRequest } from "./telemetry.ts";
 import type {
 	AnyModel,
 	Api,
@@ -57,6 +58,7 @@ import type {
 } from "./types.ts";
 import { operationSignal, raceWithAbortSignal } from "./utils/abort.ts";
 import { protectAssistantMessageStream } from "./utils/event-stream.ts";
+import { type ClientIdentity, getOpenCodeSessionHeaders, mergeClientIdentity } from "./utils/identity.ts";
 import {
 	assertChatModel,
 	assertClassifierInputSupported,
@@ -72,6 +74,7 @@ import {
 import { normalizeContext } from "./utils/transcript.ts";
 
 export { ModelsError, type ModelsErrorCode } from "./auth/resolve.ts";
+export { AI_TELEMETRY_SCHEMA } from "./telemetry.ts";
 export { getModelType, isModelType } from "./utils/model-operations.ts";
 
 export interface ModelsPublication {
@@ -195,6 +198,14 @@ export interface Provider<TApi extends Api = Api> {
 	 * shared abort signal for blocking work.
 	 */
 	refreshModels?(context: RefreshModelsContext): Promise<void>;
+
+	/**
+	 * What the network phase of `refreshModels` needs. "credential" (the default) receives the
+	 * effective credential, so an expired OAuth token is refreshed first. "configured" is for catalogs
+	 * served by a source other than the provider, such as pi.dev: the phase still runs only when the
+	 * provider is configured, but OAuth is never refreshed for it and `context.credential` is undefined.
+	 */
+	readonly refreshModelsAuth?: "credential" | "configured";
 
 	/**
 	 * Optional provider policy for credential-specific model availability.
@@ -378,6 +389,8 @@ export interface CreateModelsOptions {
 	credentials?: CredentialStore;
 	modelsStore?: ModelsStore;
 	authContext?: AuthContext;
+	/** Default identity of every request; a request's `identity` overrides it field by field. */
+	identity?: ClientIdentity;
 }
 
 function mergeHeaders(
@@ -401,6 +414,7 @@ class ModelsImpl implements MutableModels {
 	private credentials: CredentialStore;
 	private modelsStore: ModelsStore;
 	private authContext: AuthContext;
+	private identity: ClientIdentity | undefined;
 	private refreshGenerations = new Map<string, number>();
 	private refreshControllers = new Map<string, AbortController>();
 	private publicationChains = new Map<string, Promise<unknown>>();
@@ -409,6 +423,7 @@ class ModelsImpl implements MutableModels {
 		this.credentials = options?.credentials ?? new InMemoryCredentialStore();
 		this.modelsStore = options?.modelsStore ?? new InMemoryModelsStore();
 		this.authContext = options?.authContext ?? defaultAuthContext();
+		this.identity = options?.identity;
 	}
 
 	setProvider(provider: Provider): void {
@@ -588,9 +603,16 @@ class ModelsImpl implements MutableModels {
 					if (credentialError !== undefined) throw credentialError;
 					if (!allowNetwork || signal.aborted) return;
 
-					const credential = await this.resolveRefreshCredential(provider, storedCredential, signal);
-					if (!credential) return;
-					await this.runProviderRefreshPhase(provider, credential, true, options.force, generation, signal);
+					const network = await this.resolveNetworkRefresh(provider, storedCredential, signal);
+					if (!network) return;
+					await this.runProviderRefreshPhase(
+						provider,
+						network.credential,
+						true,
+						options.force,
+						generation,
+						signal,
+					);
 				})();
 
 				try {
@@ -619,6 +641,19 @@ class ModelsImpl implements MutableModels {
 		}
 
 		return { aborted: callerSignal.aborted, errors: new Map(errors) };
+	}
+
+	/** The credential for the network refresh phase, or undefined when the provider is not configured. */
+	private async resolveNetworkRefresh(
+		provider: Provider,
+		stored: Credential | undefined,
+		signal: AbortSignal,
+	): Promise<{ credential?: Credential } | undefined> {
+		if (provider.refreshModelsAuth === "configured") {
+			return (await this.checkProviderAuth(provider, stored, signal)) ? {} : undefined;
+		}
+		const credential = await this.resolveRefreshCredential(provider, stored, signal);
+		return credential ? { credential } : undefined;
 	}
 
 	private async resolveRefreshCredential(
@@ -880,7 +915,13 @@ class ModelsImpl implements MutableModels {
 			const auth = resolution.auth;
 			// Explicit request options win per-field; the Models-only transform runs last.
 			const apiKey = options?.apiKey ?? auth.apiKey;
-			let headers = mergeHeaders(auth.headers, options?.headers);
+			const requestModel: TModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
+			const sessionId =
+				options && "sessionId" in options && typeof options.sessionId === "string" ? options.sessionId : undefined;
+			let headers = mergeHeaders(
+				mergeHeaders(getOpenCodeSessionHeaders(requestModel, sessionId), auth.headers),
+				options?.headers,
+			);
 			const diagnosticSecrets = getOAuthDiagnosticSecrets(apiKey, headers, [
 				...(resolution.diagnosticSecrets ?? []),
 				...(options?.diagnosticSecrets ?? []),
@@ -889,10 +930,15 @@ class ModelsImpl implements MutableModels {
 			diagnosticSecrets.push(...getOAuthDiagnosticSecrets(apiKey, headers));
 			const env =
 				resolution.env || options?.env ? { ...(resolution.env ?? {}), ...(options?.env ?? {}) } : undefined;
-			const requestModel: TModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
+			const identity = mergeClientIdentity(this.identity, options?.identity);
 			const { transformHeaders: _transformHeaders, ...providerOptions } = options ?? {};
-			const requestOptions = { ...providerOptions, apiKey, headers, env } as Omit<TOptions, "transformHeaders"> &
-				ProviderRequestOptions<TModel>;
+			const requestOptions = {
+				...providerOptions,
+				apiKey,
+				headers,
+				env,
+				...(identity === undefined ? {} : { identity }),
+			} as Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>;
 
 			requestOptions.diagnosticSecrets = diagnosticSecrets;
 			return { requestModel, requestOptions };
@@ -908,15 +954,21 @@ class ModelsImpl implements MutableModels {
 		options?: ModelsApiStreamOptions<TApi>,
 	): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
-		return lazyStream(model, async (outer) => {
-			const provider = this.requireChatProvider(model);
-			const { requestModel, requestOptions } = await this.applyAuth(
-				model,
-				options as ModelsApiStreamOptions<Api> | undefined,
-			);
-			protectAssistantMessageStream(outer, requestOptions.diagnosticSecrets);
-			return provider.stream(requestModel, transcript, requestOptions as ApiStreamOptions<TApi>);
-		});
+		return lazyStream(
+			model,
+			async (outer) => {
+				const provider = this.requireChatProvider(model);
+				const { requestModel, requestOptions } = await this.applyAuth(
+					model,
+					options as ModelsApiStreamOptions<Api> | undefined,
+				);
+				protectAssistantMessageStream(outer, requestOptions.diagnosticSecrets);
+				options?.signal?.throwIfAborted();
+				return provider.stream(requestModel, transcript, requestOptions as ApiStreamOptions<TApi>);
+			},
+			observeModelRequest(model, options, false),
+			options?.signal,
+		);
 	}
 
 	async complete<TApi extends Api>(
@@ -929,12 +981,18 @@ class ModelsImpl implements MutableModels {
 
 	streamSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
-		return lazyStream(model, async (outer) => {
-			const provider = this.requireChatProvider(model);
-			const { requestModel, requestOptions } = await this.applyAuth(model, options);
-			protectAssistantMessageStream(outer, requestOptions.diagnosticSecrets);
-			return provider.streamSimple(requestModel, transcript, requestOptions as SimpleStreamOptions);
-		});
+		return lazyStream(
+			model,
+			async (outer) => {
+				const provider = this.requireChatProvider(model);
+				const { requestModel, requestOptions } = await this.applyAuth(model, options);
+				protectAssistantMessageStream(outer, requestOptions.diagnosticSecrets);
+				options?.signal?.throwIfAborted();
+				return provider.streamSimple(requestModel, transcript, requestOptions as SimpleStreamOptions);
+			},
+			observeModelRequest(model, options, false),
+			options?.signal,
+		);
 	}
 
 	async completeSimple(
@@ -950,15 +1008,21 @@ class ModelsImpl implements MutableModels {
 		handle: DeferredHandle,
 		options?: ModelsDeferredFetchOptions,
 	): AssistantMessageEventStream {
-		return lazyStream(model, async (outer) => {
-			const provider = this.requireChatProvider(model);
-			if (!provider.fetchDeferred) {
-				throw new SafeSetupError("deferred");
-			}
-			const { requestModel, requestOptions } = await this.applyAuth(model, options);
-			protectAssistantMessageStream(outer, requestOptions.diagnosticSecrets);
-			return provider.fetchDeferred(requestModel, handle, requestOptions as DeferredFetchOptions);
-		});
+		return lazyStream(
+			model,
+			async (outer) => {
+				const provider = this.requireChatProvider(model);
+				if (!provider.fetchDeferred) {
+					throw new SafeSetupError("deferred");
+				}
+				const { requestModel, requestOptions } = await this.applyAuth(model, options);
+				protectAssistantMessageStream(outer, requestOptions.diagnosticSecrets);
+				options?.signal?.throwIfAborted();
+				return provider.fetchDeferred(requestModel, handle, requestOptions as DeferredFetchOptions);
+			},
+			observeModelRequest(model, options, true),
+			options?.signal,
+		);
 	}
 
 	async fetchDeferred(
@@ -1093,30 +1157,50 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 	}
 
 	const baselineModels = input.models;
-	let dynamicModels: readonly ProviderModel<TApi>[] = [];
 	const fetchModels = input.fetchModels;
-	const currentModels = (): readonly ProviderModel<TApi>[] => {
+	const chatModelsOf = (models: readonly ProviderModel<TApi>[]): readonly Model<TApi>[] =>
+		models.filter((model): model is Model<TApi> => isModelType(model, "chat"));
+	// Merged once per publish, not per read: getModels() is on hot paths such as Models.getModel() (#12311).
+	let allModels: readonly ProviderModel<TApi>[] = baselineModels;
+	let chatModels = chatModelsOf(allModels);
+	const setDynamicModels = (dynamicModels: readonly ProviderModel<TApi>[]): void => {
 		const merged = [...baselineModels];
+		const indexByKey = new Map<string, number>();
+		const keyOf = (model: ProviderModel<TApi>) => `${getModelType(model)}\0${model.id}`;
+		merged.forEach((model, index) => {
+			const key = keyOf(model);
+			if (!indexByKey.has(key)) indexByKey.set(key, index);
+		});
 		for (const model of dynamicModels) {
-			const index = merged.findIndex(
-				(entry) => getModelType(entry) === getModelType(model) && entry.id === model.id,
-			);
-			if (index >= 0) merged[index] = model;
-			else merged.push(model);
+			const key = keyOf(model);
+			const index = indexByKey.get(key);
+			if (index !== undefined) {
+				merged[index] = model;
+			} else {
+				indexByKey.set(key, merged.length);
+				merged.push(model);
+			}
 		}
-		return merged;
+		allModels = merged;
+		chatModels = chatModelsOf(merged);
 	};
 	const apiFor = (model: Model<Api>): ProviderStreams | undefined => single ?? byApi?.[model.api];
 
 	const dispatch = (
 		model: Model<Api>,
 		run: (streams: ProviderStreams) => AssistantMessageEventStream,
+		signal?: AbortSignal,
 	): AssistantMessageEventStream => {
 		const streams = apiFor(model);
 		if (!streams) {
-			return lazyStream(model, async () => {
-				throw new SafeSetupError("stream");
-			});
+			return lazyStream(
+				model,
+				async () => {
+					throw new SafeSetupError("stream");
+				},
+				undefined,
+				signal,
+			);
 		}
 		return run(streams);
 	};
@@ -1127,8 +1211,8 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 		baseUrl: input.baseUrl,
 		headers: input.headers,
 		auth: input.auth,
-		getModels: () => currentModels().filter((model): model is Model<TApi> => isModelType(model, "chat")),
-		getAllModels: currentModels,
+		getModels: () => chatModels,
+		getAllModels: () => allModels,
 		refreshModels: fetchModels
 			? async (context) => {
 					if (context.stored) {
@@ -1137,9 +1221,7 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 							.map((model) => model as ProviderModel<TApi>);
 						if (
 							!(await context.publish({
-								update: () => {
-									dynamicModels = restored;
-								},
+								update: () => setDynamicModels(restored),
 							}))
 						) {
 							return;
@@ -1151,28 +1233,32 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 					const refreshed = fetched.filter(hasKnownModelType);
 					await context.publish({
 						persist: { models: refreshed, checkedAt: Date.now() },
-						update: () => {
-							dynamicModels = refreshed;
-						},
+						update: () => setDynamicModels(refreshed),
 					});
 				}
 			: undefined,
 		filterModels: input.filterModels,
 		filterAllModels: input.filterAllModels,
-		stream: (model, context, options) => dispatch(model, (streams) => streams.stream(model, context, options)),
+		stream: (model, context, options) =>
+			dispatch(model, (streams) => streams.stream(model, context, options), options?.signal),
 		streamSimple: (model, context, options) =>
-			dispatch(model, (streams) => streams.streamSimple(model, context, options)),
+			dispatch(model, (streams) => streams.streamSimple(model, context, options), options?.signal),
 	};
 
 	if (streams.some((entry) => entry.fetchDeferred !== undefined)) {
 		provider.fetchDeferred = (model, handle, options) =>
-			lazyStream(model, async () => {
-				const implementation = apiFor(model);
-				if (!implementation?.fetchDeferred) {
-					throw new SafeSetupError("deferred");
-				}
-				return implementation.fetchDeferred(model, handle, options);
-			});
+			lazyStream(
+				model,
+				async () => {
+					const implementation = apiFor(model);
+					if (!implementation?.fetchDeferred) {
+						throw new SafeSetupError("deferred");
+					}
+					return implementation.fetchDeferred(model, handle, options);
+				},
+				undefined,
+				options?.signal,
+			);
 	}
 	if (streams.some((entry) => entry.cancelDeferred !== undefined)) {
 		provider.cancelDeferred = async (model, handle, options) => {
@@ -1247,11 +1333,16 @@ export function calculateCost(model: AnyModel, usage: Usage): Usage["cost"] {
 	// Anthropic charges 2x base input for 1h cache writes.
 	const longWrite = usage.cacheWrite1h ?? 0;
 	const shortWrite = usage.cacheWrite - longWrite;
+	// Image models price image tokens at `imageOutput` and the rest of output at `output`. Without the
+	// provider's split, all output counts as image tokens: the image price never undercharges.
+	const imageRate = model.cost.imageOutput;
+	const imageTokens = imageRate === undefined ? 0 : Math.min(usage.output, usage.imageOutput ?? usage.output);
 	usage.cost.input = (rates.input / 1000000) * usage.input;
-	usage.cost.output = (rates.output / 1000000) * usage.output;
+	usage.cost.output = (rates.output * (usage.output - imageTokens) + (imageRate ?? 0) * imageTokens) / 1000000;
 	usage.cost.cacheRead = (rates.cacheRead / 1000000) * usage.cacheRead;
 	usage.cost.cacheWrite = (rates.cacheWrite * shortWrite + rates.input * 2 * longWrite) / 1000000;
 	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+	usage.cost.totalFromProvider = false;
 	return usage.cost;
 }
 

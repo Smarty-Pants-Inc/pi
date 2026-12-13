@@ -1112,7 +1112,8 @@ describe("operator exit and compaction settlement", () => {
 		h.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
 		await h.session.prompt("active");
 		unsubscribe();
-		expect(h.session.getLastAssistantText()).toBeUndefined();
+		// #12119: follow-up fails after the first answer, steering before it. /copy skips the empty error.
+		expect(h.session.getLastAssistantText()).toBe(mode === "followUp" ? "first" : undefined);
 		expect(h.session.state.errorMessage).toBe("P1 publication failed");
 		expect(h.session.queuedInputRevision).toBeGreaterThan(revisionBeforeDelivery);
 		expect(h.eventsOfType("message_start").some((event) => event.message === message)).toBe(true);

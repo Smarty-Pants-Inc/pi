@@ -220,15 +220,15 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 			reject(new RetrySleepAbortError());
 			return;
 		}
-		const timeout = setTimeout(resolve, ms);
-		signal?.addEventListener(
-			"abort",
-			() => {
-				clearTimeout(timeout);
-				reject(new RetrySleepAbortError());
-			},
-			{ once: true },
-		);
+		const onAbort = () => {
+			clearTimeout(timeout);
+			reject(new RetrySleepAbortError());
+		};
+		const timeout = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
 	});
 }
 
@@ -366,7 +366,14 @@ export function isRetryableAssistantError(
 		options?.discardPartialOutput === true &&
 		message.content.every((block) => block.type === "text" || block.type === "thinking");
 	const output = hasAssistantOutput(message) || observed?.answer === true || observed?.reasoning === true;
-	if (output && !discardPartialOutput && !isReasoningOnlyPrematureStream(message, observed)) return false;
+	// OpenRouter can report a failed Gemini generation as a successful stop after only thinking or whitespace.
+	const emptyOpenRouterStop =
+		message.api === "openai-completions" &&
+		message.rawStopReason === "stop.MALFORMED_RESPONSE" &&
+		!observed?.answer &&
+		message.content.every((block) => block.type === "thinking" || (block.type === "text" && !block.text.trim()));
+	if (output && !discardPartialOutput && !emptyOpenRouterStop && !isReasoningOnlyPrematureStream(message, observed))
+		return false;
 	// An observer can fail after receiving generated output but before normalization records it.
 	// Retrying its transient-looking error would regenerate output, not repair the observer.
 	if (message.diagnostics?.some((diagnostic) => diagnostic.type === "provider_stream_observer_error")) return false;

@@ -1,8 +1,8 @@
-import { constants, copyFileSync, existsSync, mkdirSync } from "node:fs";
-import { basename, join, parse, resolve } from "node:path";
+import { constants, copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { basename, join, parse } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { raceWithAbortSignal } from "../utils/abort.ts";
-import { resolvePath } from "../utils/paths.ts";
+import { pathsEqual, resolvePath } from "../utils/paths.ts";
 import type { AgentSession } from "./agent-session.ts";
 import type { AgentSessionRuntimeDiagnostic, AgentSessionServices } from "./agent-session-services.ts";
 import type {
@@ -96,6 +96,8 @@ export class AgentSessionRuntime {
 	private readonly createRuntime: CreateAgentSessionRuntimeFactory;
 	private _diagnostics: AgentSessionRuntimeDiagnostic[];
 	private _modelFallbackMessage?: string;
+	/** `type\0message` of every diagnostic takeUnreportedDiagnostics() returned so far. */
+	private readonly reportedDiagnosticKeys = new Set<string>();
 	readonly #owner?: OrdinaryOwnerContext;
 	#ownerDisposal?: Promise<void>;
 	private _disposed = false;
@@ -229,6 +231,23 @@ export class AgentSessionRuntime {
 	 */
 	setLifecycleCompleteHandler(handler?: () => boolean | undefined): void {
 		this.lifecycleCompleteHandler = handler;
+	}
+
+	/**
+	 * Return the current runtime's diagnostics that were not reported yet, and mark them reported.
+	 *
+	 * The host calls this at startup and after each session replacement (/new, /resume, /fork,
+	 * import), whose runtime collects its diagnostics again. A diagnostic with the same type and
+	 * message as one returned before is left out, so an unchanged settings warning is not repeated
+	 * on every replacement.
+	 */
+	takeUnreportedDiagnostics(): AgentSessionRuntimeDiagnostic[] {
+		return this._diagnostics.filter((diagnostic) => {
+			const key = `${diagnostic.type}\0${diagnostic.message}`;
+			if (this.reportedDiagnosticKeys.has(key)) return false;
+			this.reportedDiagnosticKeys.add(key);
+			return true;
+		});
 	}
 
 	setRebindSession(rebindSession?: (session: AgentSession) => Promise<void>): void {
@@ -521,7 +540,11 @@ export class AgentSessionRuntime {
 			}
 
 			const previousSessionFile = outgoing.session.sessionFile;
-			const sessionManager = SessionManager.open(sessionPath, undefined, options?.cwdOverride);
+			const sessionManager = SessionManager.open(
+				sessionPath,
+				outgoing.sessionManager.getCustomSessionDir(),
+				options?.cwdOverride,
+			);
 			assertSessionCwdExists(sessionManager, this.cwd);
 			await this.teardownCurrent(outgoing, "resume", sessionManager.getSessionFile());
 			this.#assertCurrent(outgoing);
@@ -557,7 +580,7 @@ export class AgentSessionRuntime {
 			}
 
 			const previousSessionFile = outgoing.session.sessionFile;
-			const sessionDir = outgoing.sessionManager.getSessionDir();
+			const sessionDir = outgoing.sessionManager.getCustomSessionDir();
 			const sessionManager = outgoing.sessionManager.isPersisted()
 				? SessionManager.create(this.cwd, sessionDir)
 				: SessionManager.inMemory(this.cwd);
@@ -631,7 +654,7 @@ export class AgentSessionRuntime {
 				if (!currentSessionFile) {
 					throw new Error("Persisted session is missing a session file");
 				}
-				const sessionDir = outgoing.sessionManager.getSessionDir();
+				const sessionDir = outgoing.sessionManager.getCustomSessionDir();
 				if (!targetLeafId) {
 					const sessionManager = SessionManager.create(this.cwd, sessionDir);
 					sessionManager.newSession({ parentSession: currentSessionFile });
@@ -653,7 +676,8 @@ export class AgentSessionRuntime {
 				if (!existsSync(currentSessionFile)) {
 					throw new Error("This session has not been saved yet. Send a message before cloning or forking it.");
 				}
-				const sessionManager = SessionManager.open(currentSessionFile, sessionDir);
+				// Keep the cwd the session runs in; it differs from the header's after "continue in current cwd".
+				const sessionManager = SessionManager.open(currentSessionFile, sessionDir, this.cwd);
 				const forkedSessionPath = sessionManager.createBranchedSession(targetLeafId);
 				if (!forkedSessionPath) {
 					throw new Error("Failed to create forked session");
@@ -719,7 +743,7 @@ export class AgentSessionRuntime {
 			}
 
 			let destinationPath = join(sessionDir, basename(resolvedPath));
-			const sourceAlreadyStored = resolve(destinationPath) === resolvedPath;
+			const sourceAlreadyStored = pathsEqual(destinationPath, resolvedPath);
 			if (!sourceAlreadyStored) {
 				const { name, ext } = parse(destinationPath);
 				let suffix = 1;
@@ -738,8 +762,18 @@ export class AgentSessionRuntime {
 				copyFileSync(resolvedPath, destinationPath, constants.COPYFILE_EXCL);
 			}
 
-			const sessionManager = SessionManager.open(destinationPath, sessionDir, cwdOverride);
-			assertSessionCwdExists(sessionManager, this.cwd);
+			const sessionManager = SessionManager.open(
+				destinationPath,
+				outgoing.sessionManager.getCustomSessionDir(),
+				cwdOverride,
+			);
+			try {
+				assertSessionCwdExists(sessionManager, this.cwd);
+			} catch (error) {
+				// The import did not happen; drop only the exclusive copy, never the source.
+				if (!sourceAlreadyStored) rmSync(destinationPath, { force: true });
+				throw error;
+			}
 			await this.teardownCurrent(outgoing, "resume", sessionManager.getSessionFile());
 			this.#assertCurrent(outgoing);
 			await this.#replace(
@@ -914,6 +948,7 @@ export class AgentSessionRuntime {
 								this.#assertIdentity(outgoing);
 								outgoing.session.dispose();
 								this._disposed = true;
+								await this.services.modelRuntime.settleCredentialWrites();
 							},
 						})
 						.then(resolve, reject);
@@ -930,6 +965,8 @@ export class AgentSessionRuntime {
 			this.#assertCurrent(outgoing, true);
 			outgoing.session.dispose();
 			this._disposed = true;
+			// Don't exit before a rotated OAuth refresh token has been saved (#11692).
+			await this.services.modelRuntime.settleCredentialWrites();
 		} finally {
 			releaseInputs();
 		}

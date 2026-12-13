@@ -42,7 +42,12 @@ function setupErrorText(error: unknown): string {
 	return requestSetupError(error).message;
 }
 
-function createSetupErrorMessage(model: Model<Api>, error: unknown, timestamp: number): AssistantMessage {
+function createSetupErrorMessage(
+	model: Model<Api>,
+	error: unknown,
+	timestamp: number,
+	stopReason: "error" | "aborted",
+): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [],
@@ -57,8 +62,8 @@ function createSetupErrorMessage(model: Model<Api>, error: unknown, timestamp: n
 			totalTokens: 0,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
-		stopReason: "error",
-		errorMessage: setupErrorText(error),
+		stopReason,
+		errorMessage: stopReason === "aborted" ? "Operation aborted" : setupErrorText(error),
 		timestamp,
 	};
 }
@@ -69,18 +74,34 @@ function hasResult(
 	return typeof (source as { result?: unknown }).result === "function";
 }
 
+/** Synchronous, read-only observation of the stream's existing forwarding path. */
+export interface LazyStreamObserver {
+	onEvent?(event: AssistantMessageEvent): void;
+	onResult?(result: AssistantMessage | undefined): void;
+}
+
 async function forwardStream(
 	target: AssistantMessageEventStream,
 	source: AsyncIterable<AssistantMessageEvent>,
+	observer: LazyStreamObserver | undefined,
+	observeResult: (result: AssistantMessage | undefined) => void,
 	completion?: Promise<AssistantMessage>,
 ): Promise<void> {
+	let result: AssistantMessage | undefined;
 	for await (const event of source) {
 		// A pending source may ignore cancellation. Its terminal must not publish
 		// over an abort that won the result race while iteration was suspended.
 		if (completion && (event.type === "done" || event.type === "error")) await completion;
 		target.push(event);
+		observer?.onEvent?.(event);
+		if (event.type === "done") result = event.message;
+		else if (event.type === "error") result = event.error;
 	}
-	target.end(completion ? await completion : hasResult(source) ? await source.result() : undefined);
+	if (completion) result = await completion;
+	else if (hasResult(source)) result = await source.result();
+	target.end(result);
+	// Observe the published copy. A custom source may not have protected its own error text.
+	observeResult(observer && result ? await target.result() : result);
 }
 
 /**
@@ -92,10 +113,18 @@ async function forwardStream(
 export function lazyStream(
 	model: Model<Api>,
 	setup: (outer: AssistantMessageEventStream) => Promise<AsyncIterable<AssistantMessageEvent>>,
+	observer?: LazyStreamObserver,
 	signal?: AbortSignal,
 ): AssistantMessageEventStream {
 	const startedAt = Date.now();
 	const outer = new AssistantMessageEventStream();
+	let observedResult = false;
+	const observeResult = (result: AssistantMessage | undefined): void => {
+		if (observedResult) return;
+		observedResult = true;
+		observer?.onResult?.(result);
+	};
+
 	// Only our private abort outcome may classify cancellation. A real failure
 	// can be the very same object the caller later supplies as signal.reason.
 	const cancelled = Symbol("setup aborted");
@@ -126,20 +155,20 @@ export function lazyStream(
 							return outcome;
 						})
 					: undefined;
-			if (completion) await Promise.all([forwardStream(outer, inner, completion), completion]);
-			else await forwardStream(outer, inner);
+			if (completion)
+				await Promise.all([forwardStream(outer, inner, observer, observeResult, completion), completion]);
+			else await forwardStream(outer, inner, observer, observeResult);
 		} finally {
 			if (onAbort) signal?.removeEventListener("abort", onAbort);
 		}
-	})().catch((error) => {
-		const aborted = error === cancelled;
-		const message = createSetupErrorMessage(model, error, startedAt);
-		if (aborted) {
-			message.stopReason = "aborted";
-			message.errorMessage = "Operation aborted";
-		}
-		outer.push({ type: "error", reason: aborted ? "aborted" : "error", error: message });
+	})().catch(async (error) => {
+		const reason = error === cancelled ? "aborted" : "error";
+		const message = createSetupErrorMessage(model, error, startedAt, reason);
+		const event: AssistantMessageEvent = { type: "error", reason, error: message };
+		outer.push(event);
+		observer?.onEvent?.(event);
 		outer.end(message);
+		observeResult(await outer.result());
 	});
 
 	return outer;
@@ -166,6 +195,7 @@ export function lazyApi(load: () => Promise<ProviderStreams>, capabilities?: Laz
 					options?.signal?.throwIfAborted();
 					return implementation.stream(model, context, options);
 				},
+				undefined,
 				options?.signal,
 			),
 		streamSimple: (model, context, options) =>
@@ -177,6 +207,7 @@ export function lazyApi(load: () => Promise<ProviderStreams>, capabilities?: Laz
 					options?.signal?.throwIfAborted();
 					return implementation.streamSimple(model, context, options);
 				},
+				undefined,
 				options?.signal,
 			),
 	};
@@ -192,6 +223,7 @@ export function lazyApi(load: () => Promise<ProviderStreams>, capabilities?: Laz
 					if (!implementation.fetchDeferred) throw new Error("API does not support deferred responses");
 					return implementation.fetchDeferred(model, handle, options);
 				},
+				undefined,
 				options?.signal,
 			);
 	}

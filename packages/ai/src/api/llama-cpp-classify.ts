@@ -12,6 +12,7 @@ import type {
 } from "../types.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
 import { providerHeadersToRecord } from "../utils/headers.ts";
+import { getIdentityHeaders } from "../utils/identity.ts";
 import { providerResponse } from "../utils/provider-observation.ts";
 import { retryProviderRequest } from "../utils/provider-retry.ts";
 
@@ -236,6 +237,7 @@ async function post(request: RequestContext, path: string, body: unknown, observ
 	const requestFetch = options?.fetch ?? globalThis.fetch;
 	const headers =
 		providerHeadersToRecord(
+			getIdentityHeaders(model, options?.identity),
 			{
 				"content-type": "application/json",
 				...(options?.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
@@ -243,7 +245,7 @@ async function post(request: RequestContext, path: string, body: unknown, observ
 			model.headers,
 			options?.headers,
 		) ?? {};
-	const { response, json } = await retryProviderRequest(
+	return retryProviderRequest(
 		async () => {
 			const timeoutSignal = options?.timeoutMs !== undefined ? AbortSignal.timeout(options.timeoutMs) : undefined;
 			const signal =
@@ -257,19 +259,24 @@ async function post(request: RequestContext, path: string, body: unknown, observ
 					body: JSON.stringify(payload),
 					signal,
 				});
+				// Reported before the body is read, so a body that fails to arrive still reports its status.
+				if (observe) {
+					await options?.onResponse?.(providerResponse(next.status));
+				}
 				if (!next.ok) throw httpError(next, await next.text());
-				return { response: next, json: (await next.json()) as unknown };
+				return (await next.json()) as unknown;
 			} catch (error) {
 				if (timeoutSignal?.aborted && !options?.signal?.aborted) throw timeoutError(options!.timeoutMs!);
 				throw error;
 			}
 		},
-		{ maxRetries: options?.maxRetries ?? 2, maxRetryDelayMs: options?.maxRetryDelayMs, signal: options?.signal },
+		{
+			maxRetries: options?.maxRetries ?? 2,
+			maxRetryDelayMs: options?.maxRetryDelayMs,
+			beforeProviderRequest: options?.beforeProviderRequest,
+			signal: options?.signal,
+		},
 	);
-	if (observe) {
-		await options?.onResponse?.(providerResponse(response.status));
-	}
-	return json;
 }
 
 function tokenIds(body: unknown): number[] {

@@ -36,8 +36,6 @@ export function attachJsonlLineReader(
 	let buffer = "";
 	let bufferedBytes = 0;
 	let stopped = false;
-	const completedLineByteLengths: number[] = [];
-	let completedLineByteLengthIndex = 0;
 
 	const resetBuffer = () => {
 		buffer = "";
@@ -49,8 +47,6 @@ export function attachJsonlLineReader(
 		if (maxBufferedBytes === undefined || bufferedBytes <= maxBufferedBytes) return false;
 		stopped = true;
 		resetBuffer();
-		completedLineByteLengths.length = 0;
-		completedLineByteLengthIndex = 0;
 		options.onBufferOverflow?.();
 		return true;
 	};
@@ -58,37 +54,23 @@ export function attachJsonlLineReader(
 	const onData = (chunk: string | Buffer) => {
 		if (stopped) return;
 
+		// Scan only the new chunk, counting raw bytes before decoding malformed UTF-8.
 		let start = 0;
 		while (true) {
-			const newlineIndex = typeof chunk === "string" ? chunk.indexOf("\n", start) : chunk.indexOf(0x0a, start);
+			const newlineIndex = chunk.indexOf("\n", start);
 			if (newlineIndex === -1) break;
-
-			bufferedBytes +=
-				typeof chunk === "string" ? Buffer.byteLength(chunk.slice(start, newlineIndex)) : newlineIndex - start;
-			bufferedBytes++;
-			completedLineByteLengths.push(bufferedBytes);
-			bufferedBytes = 0;
-			start = newlineIndex + 1;
+			const end = newlineIndex + 1;
+			const frame = typeof chunk === "string" ? chunk.slice(start, end) : chunk.subarray(start, end);
+			const rawFramedByteLength = bufferedBytes + Buffer.byteLength(frame);
+			// Decode through LF to flush any partial character before the delimiter.
+			const line = buffer + (typeof frame === "string" ? frame : decoder.write(frame)).slice(0, -1);
+			resetBuffer();
+			start = end;
+			onLine(line.endsWith("\r") ? line.slice(0, -1) : line, rawFramedByteLength);
 		}
-		bufferedBytes += typeof chunk === "string" ? Buffer.byteLength(chunk.slice(start)) : chunk.byteLength - start;
-
-		buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
-		while (true) {
-			const newlineIndex = buffer.indexOf("\n");
-			if (newlineIndex === -1) break;
-
-			const line = buffer.slice(0, newlineIndex);
-			buffer = buffer.slice(newlineIndex + 1);
-			onLine(
-				line.endsWith("\r") ? line.slice(0, -1) : line,
-				completedLineByteLengths[completedLineByteLengthIndex++]!,
-			);
-		}
-		if (completedLineByteLengthIndex === completedLineByteLengths.length) {
-			completedLineByteLengths.length = 0;
-			completedLineByteLengthIndex = 0;
-		}
-
+		const tail = typeof chunk === "string" ? chunk.slice(start) : chunk.subarray(start);
+		bufferedBytes += Buffer.byteLength(tail);
+		buffer += typeof tail === "string" ? tail : decoder.write(tail);
 		exceedsBufferLimit();
 	};
 

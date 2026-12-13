@@ -1,13 +1,15 @@
 //! `pty`: a program in a pseudo-terminal, for interactive terminals. Unlike `exec`, output is the terminal's raw
 //! bytes, and the program reads input: `ptyWrite`, `ptyResize` and `ptyForeground` address the running `pty` request by
-//! its id.
+//! its id. A `pty` with `keep` runs under a holder instead (kept/).
 
 use crate::errors::Failure;
-use crate::exec::{Control, Groups};
+use crate::exec::{Control, Groups, running};
 #[cfg(unix)]
-use crate::exec::{Message, kill_group};
+use crate::exec::{Message, Registered, kill_group, register};
 #[cfg(unix)]
 use crate::frame::{EVENT, Frame};
+#[cfg(unix)]
+use crate::output::Gate;
 use crate::output::Output;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -38,8 +40,18 @@ impl Drop for Input {
     }
 }
 
-/// What `ptyWrite`, `ptyResize` and `ptyForeground` reach: the terminal of one running `pty` request.
-pub struct Terminal {
+/// What `ptyWrite`, `ptyResize` and `ptyForeground` reach: the terminal of one running `pty` request, or an attachment
+/// to a kept terminal (`pty` with `keep`, `ptyAttach`), whose holder does the work.
+pub enum Terminal {
+    // Windows runs no `pty` (it answers ENOTSUP), so nothing makes one there.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Own(Own),
+    #[cfg(unix)]
+    Kept(crate::kept::Attachment),
+}
+
+/// The terminal a `pty` request without `keep` runs its program in.
+pub struct Own {
     input: Sender<Input>,
     queued: Arc<AtomicUsize>,
     #[cfg(unix)]
@@ -55,11 +67,11 @@ pub type Terminals = Arc<Mutex<HashMap<u32, Arc<Terminal>>>>;
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct PtyRequest {
     argv: Option<Vec<String>>,
-    cwd: String,
+    pub cwd: String,
     env: Map<String, Value>,
     inherit_env: bool,
-    cols: u16,
-    rows: u16,
+    pub cols: u16,
+    pub rows: u16,
 }
 
 fn size(json: &Value, key: &str) -> Result<u16, Failure> {
@@ -74,25 +86,8 @@ fn size(json: &Value, key: &str) -> Result<u16, Failure> {
 
 impl PtyRequest {
     pub fn from_json(json: &Value) -> Result<PtyRequest, Failure> {
-        let argv = match &json["argv"] {
-            Value::Null => None,
-            value => Some(
-                value
-                    .as_array()
-                    .and_then(|items| {
-                        items
-                            .iter()
-                            .map(|item| item.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .filter(|argv: &Vec<String>| !argv.is_empty())
-                    .ok_or_else(|| {
-                        Failure::new("EINVAL", "argv must be a non-empty array of strings")
-                    })?,
-            ),
-        };
         Ok(PtyRequest {
-            argv,
+            argv: crate::exec::argv(json)?,
             cwd: json["cwd"]
                 .as_str()
                 .ok_or_else(|| Failure::new("EINVAL", "pty needs cwd"))?
@@ -106,20 +101,17 @@ impl PtyRequest {
 }
 
 fn find(terminals: &Terminals, json: &Value) -> Result<Arc<Terminal>, Failure> {
-    let target = json["target"]
-        .as_u64()
-        .ok_or_else(|| Failure::new("EINVAL", "missing field target"))?;
-    terminals
-        .lock()
-        .unwrap()
-        .get(&(target as u32))
-        .cloned()
-        .ok_or_else(|| Failure::new("EBADF", "no running terminal with this id"))
+    running(terminals, json, "terminal")
 }
 
 /// Queue input for the terminal; it is written in the order it arrives, without holding up other requests.
 pub fn write(terminals: &Terminals, json: &Value, payload: Vec<u8>) -> Result<Value, Failure> {
     let terminal = find(terminals, json)?;
+    let terminal = match &*terminal {
+        Terminal::Own(terminal) => terminal,
+        #[cfg(unix)]
+        Terminal::Kept(attachment) => return attachment.write(payload),
+    };
     // Empty writes need no queue entry; a byte budget must also bound the number of queued entries.
     if payload.is_empty() {
         return Ok(json!({}));
@@ -151,32 +143,45 @@ pub fn write(terminals: &Terminals, json: &Value, payload: Vec<u8>) -> Result<Va
 pub fn resize(terminals: &Terminals, json: &Value) -> Result<Value, Failure> {
     let terminal = find(terminals, json)?;
     let (cols, rows) = (size(json, "cols")?, size(json, "rows")?);
-    #[cfg(unix)]
-    unix::set_size(&terminal.master, cols, rows)
-        .map_err(|error| Failure::io(&error, "ioctl", "pty"))?;
-    #[cfg(not(unix))]
-    let _ = (terminal, cols, rows);
-    Ok(json!({}))
+    match &*terminal {
+        Terminal::Own(terminal) => {
+            #[cfg(unix)]
+            unix::set_size(&terminal.master, cols, rows)
+                .map_err(|error| Failure::io(&error, "ioctl", "pty"))?;
+            #[cfg(not(unix))]
+            let _ = (terminal, cols, rows);
+            Ok(json!({}))
+        }
+        #[cfg(unix)]
+        Terminal::Kept(attachment) => attachment.resize(cols, rows),
+    }
 }
 
 /// The process group in the terminal's foreground when it is not the program's own: a job a shell started, such as an
-/// editor. `{ foreground: null }` while the program itself is in front (a shell at its prompt).
-pub fn foreground(terminals: &Terminals, json: &Value) -> Result<Value, Failure> {
+/// editor. `{ foreground: null }` while the program itself is in front (a shell at its prompt). `None` when the holder
+/// of a kept terminal answers request `id` itself, later.
+pub fn foreground(terminals: &Terminals, json: &Value, id: u32) -> Result<Option<Value>, Failure> {
     let terminal = find(terminals, json)?;
-    #[cfg(unix)]
-    {
-        let group = unix::foreground(&terminal.master)
-            .map_err(|error| Failure::io(&error, "tcgetpgrp", "pty"))?;
-        if group <= 0 || group as u32 == terminal.pid {
-            return Ok(json!({ "foreground": null }));
+    match &*terminal {
+        #[cfg(unix)]
+        Terminal::Own(terminal) => {
+            let group = unix::foreground(&terminal.master)
+                .map_err(|error| Failure::io(&error, "tcgetpgrp", "pty"))?;
+            if group <= 0 || group as u32 == terminal.pid {
+                return Ok(Some(json!({ "foreground": null })));
+            }
+            let name = unix::process_name(group);
+            Ok(Some(
+                json!({ "foreground": { "pid": group, "name": name } }),
+            ))
         }
-        let name = unix::process_name(group);
-        Ok(json!({ "foreground": { "pid": group, "name": name } }))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = terminal;
-        Ok(json!({ "foreground": null }))
+        #[cfg(not(unix))]
+        Terminal::Own(_) => {
+            let _ = id;
+            Ok(Some(json!({ "foreground": null })))
+        }
+        #[cfg(unix)]
+        Terminal::Kept(attachment) => attachment.foreground(id).map(|()| None),
     }
 }
 
@@ -225,16 +230,16 @@ pub fn run(
         unix::spawn(&request).map_err(|error| Failure::new("spawn_error", error.to_string()))?;
     let master = Arc::new(master);
     let pid = child.id();
-    groups.lock().unwrap().insert(pid);
+    let registered = register(groups, pid);
     let (input, inputs) = mpsc::channel::<Input>();
     terminals.lock().unwrap().insert(
         id,
-        Arc::new(Terminal {
+        Arc::new(Terminal::Own(Own {
             input,
             queued: Arc::new(AtomicUsize::new(0)),
             master: master.clone(),
             pid,
-        }),
+        })),
     );
     output.control(Frame::new(
         EVENT,
@@ -243,25 +248,40 @@ pub fn run(
     ));
 
     let stop = Arc::new(AtomicBool::new(false));
-    let reader = {
+    // A thread that cannot start (a task limit) fails the terminal; the started program is killed and reaped.
+    let abandon = |mut child: std::process::Child, error: std::io::Error| {
+        stop.store(true, Ordering::SeqCst);
+        kill_group(pid);
+        // Forgotten before it is reaped: then its pid may name another program, which a shutdown must not reach.
+        registered.forget(groups);
+        let _ = child.wait();
+        terminals.lock().unwrap().remove(&id);
+        Failure::new("spawn_error", error.to_string())
+    };
+    // Like a full pipe: a program that writes faster than the link waits.
+    let gate = Gate::new(output);
+    let started = {
         let master = master.clone();
         let sender = sender.clone();
         let stop = stop.clone();
-        let output = output.clone();
-        thread::spawn(move || {
+        let gate = gate.clone();
+        thread::Builder::new().spawn(move || {
             unix::read(&master, &stop, |bytes| {
-                let delivered = sender.send(Message::Data(0, bytes.to_vec())).is_ok();
-                // Like a full pipe: a program that writes faster than the link waits.
-                output.wait_for_room(&stop);
-                delivered
+                gate.pass(&stop, || {
+                    sender.send(Message::Data(0, bytes.to_vec())).is_ok()
+                })
             });
             let _ = sender.send(Message::Eof(0));
         })
     };
-    let writer = {
+    let reader = match started {
+        Ok(reader) => reader,
+        Err(error) => return Err(abandon(child, error)),
+    };
+    let started = {
         let master = master.clone();
         let stop = stop.clone();
-        thread::spawn(move || {
+        thread::Builder::new().spawn(move || {
             for input in inputs {
                 if !unix::write_all(&master, &input.bytes, &stop) {
                     return;
@@ -270,14 +290,20 @@ pub fn run(
             }
         })
     };
+    let writer = match started {
+        Ok(writer) => writer,
+        Err(error) => return Err(abandon(child, error)),
+    };
     let waiter = sender.clone();
-    thread::spawn(move || {
+    if let Err(error) = thread::Builder::new().spawn(move || {
         // Observe only: the request retains Child and the unreaped leader pins its PID/PGID.
         let _ = waiter.send(match unix::wait_for_exit(pid) {
             Ok(status) => Message::Exit(status),
             Err(error) => Message::WaitFailed(error.to_string()),
         });
-    });
+    }) {
+        return Err(abandon(child, error));
+    }
     drop(sender);
 
     let mut status = None;
@@ -288,7 +314,7 @@ pub fn run(
     let mut cleanup = None;
     let mut terminate = |observation_failed| {
         cleanup_group(
-            pid,
+            registered,
             groups,
             || {
                 if observation_failed {
@@ -298,7 +324,11 @@ pub fn run(
                         error: Some(std::io::Error::other("leader exit observation failed")),
                     }
                 } else {
-                    unix::terminate_group(pid)
+                    let outcome = unix::terminate_group(pid);
+                    // Job control can put other jobs in groups of their own. End the whole session
+                    // while its leader is still pinned, even when our group was already empty.
+                    registered.kill(groups);
+                    outcome
                 }
             },
             || unix::reap(&mut child),
@@ -308,9 +338,7 @@ pub fn run(
     let kill = |killed: &mut bool| {
         if !*killed {
             *killed = true;
-            // The observer never reaps, even on cancel: the live or zombie leader still pins this PGID.
-            // Exit fences this closure before reaping; WaitFailed breaks without processing another message.
-            kill_group(pid);
+            registered.kill(groups);
         }
     };
     if control.killed.load(Ordering::SeqCst) {
@@ -323,11 +351,16 @@ pub fn run(
         let wait = match idle_until {
             Some(idle) => {
                 let now = Instant::now();
-                if now >= idle {
+                if now < idle {
+                    idle - now
+                } else if gate.held() {
+                    // Silence while the link holds the reader up is not the end of the output.
+                    idle_until = Some(now + EXIT_GRACE);
+                    EXIT_GRACE
+                } else {
                     // A background job may keep the terminal open after the program exited.
                     break;
                 }
-                idle - now
             }
             None => Duration::from_secs(3600),
         };
@@ -398,27 +431,24 @@ struct GroupTermination {
 
 #[cfg(unix)]
 fn cleanup_group(
-    pid: u32,
+    registered: Registered,
     groups: &Groups,
     terminate: impl FnOnce() -> GroupTermination,
     reap: impl FnOnce() -> std::io::Result<()>,
     log_error: impl FnOnce(&str),
 ) -> Result<(), Failure> {
-    // Keep shutdown from signalling between the last group signal, reaping, and record removal.
     // The unreaped leader reserves the PID/PGID for the entire bounded cleanup, including failure.
-    let mut groups = groups.lock().unwrap();
+    let pid = registered.pid;
     let outcome = terminate();
     let reaped = if outcome.confirmed {
-        let reaped = reap();
-        // Once reaping can release the identity pin, no subsequent shutdown signal may use this PGID.
-        groups.remove(&pid);
-        Some(reaped)
+        // Forget under the registry lock before reaping: shutdown must never signal a reused pid.
+        registered.forget(groups);
+        Some(reap())
     } else {
         // Dropping std::process::Child does not reap it. Keep the leader and its record pinned until
         // daemon shutdown; never start a worker or release ownership of an unconfirmed group.
         None
     };
-    drop(groups);
     if outcome.error.is_none() && matches!(reaped, Some(Ok(()))) {
         return Ok(());
     }
@@ -443,11 +473,11 @@ mod tests {
     fn cleanup_success_removes_record_without_worker() {
         let groups: Groups = Arc::new(Mutex::new(Default::default()));
         let pid = 123;
-        groups.lock().unwrap().insert(pid);
+        let registered = register(&groups, pid);
         let caller = std::thread::current().id();
         let mut attempts = 0;
         cleanup_group(
-            pid,
+            registered,
             &groups,
             || {
                 assert_eq!(std::thread::current().id(), caller);
@@ -481,13 +511,13 @@ mod tests {
             let (_master, mut child) = unix::spawn(&request).unwrap();
             let pid = child.id();
             unix::wait_for_exit(pid).unwrap();
-            groups.lock().unwrap().insert(pid);
+            let registered = register(&groups, pid);
             let caller = std::thread::current().id();
             let attempts = std::cell::Cell::new(0);
             let mut logs = Vec::new();
             let reaps = std::cell::Cell::new(0);
             let error = cleanup_group(
-                pid,
+                registered,
                 &groups,
                 || {
                     assert_eq!(std::thread::current().id(), caller);
@@ -516,7 +546,7 @@ mod tests {
             )
             .unwrap_err();
             let pinned = unix::wait_for_exit(pid).is_ok();
-            let retained = groups.lock().unwrap().contains(&pid);
+            let retained = groups.lock().unwrap().contains_key(&pid);
             // The test owns the exited child, and must not leak its pin on either implementation.
             unix::reap(&mut child).unwrap();
             groups.lock().unwrap().remove(&pid);
@@ -539,11 +569,11 @@ mod tests {
     fn confirmed_cleanup_preserves_probe_error_and_logs_once() {
         let groups: Groups = Arc::new(Mutex::new(Default::default()));
         let pid = 123;
-        groups.lock().unwrap().insert(pid);
+        let registered = register(&groups, pid);
         let mut reaps = 0;
         let mut logs = Vec::new();
         let error = cleanup_group(
-            pid,
+            registered,
             &groups,
             || GroupTermination {
                 confirmed: true,
@@ -590,12 +620,12 @@ mod tests {
         let (input, inputs) = std::sync::mpsc::channel();
         terminals.lock().unwrap().insert(
             3,
-            Arc::new(Terminal {
+            Arc::new(Terminal::Own(Own {
                 input,
                 queued: queued.clone(),
                 master: Arc::new(std::fs::File::open("/dev/null").unwrap()),
                 pid: 0,
-            }),
+            })),
         );
         let target = json!({ "target": 3 });
         write(&terminals, &target, vec![0; INPUT_LIMIT]).unwrap();
@@ -659,7 +689,10 @@ mod tests {
                 _ => break false,
             }
         };
-        let queued = terminals.lock().unwrap().get(&2).unwrap().queued.clone();
+        let queued = match &**terminals.lock().unwrap().get(&2).unwrap() {
+            Terminal::Own(terminal) => terminal.queued.clone(),
+            Terminal::Kept(_) => unreachable!(),
+        };
         let first = write(&terminals, &json!({ "target": 2 }), vec![b'a'; INPUT_LIMIT]);
         let second = write(&terminals, &json!({ "target": 2 }), vec![b'b']);
         let oversized = write(
@@ -849,8 +882,9 @@ mod tests {
     }
 }
 
+/// The pseudo-terminal itself, which kept terminals' holders use too.
 #[cfg(unix)]
-mod unix {
+pub mod unix {
     use super::{GroupTermination, PtyRequest};
     use std::fs::File;
     use std::io::{self, Read, Write};
@@ -1091,10 +1125,9 @@ mod unix {
     fn group_has_live_members(pid: u32, deadline: std::time::Instant) -> io::Result<bool> {
         for entry in std::fs::read_dir("/proc")? {
             if std::time::Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "PTY group probe exceeded deadline",
-                ));
+                // A final scan can straddle the end of the grace period. Treat it as still live:
+                // escalate TERM to KILL, or leave cleanup unconfirmed if the KILL window ended.
+                return Ok(true);
             }
             let entry = entry?;
             let Some(member) = entry
@@ -1170,10 +1203,8 @@ mod unix {
             .take(bytes as usize / std::mem::size_of::<libc::pid_t>())
         {
             if std::time::Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "PTY group probe exceeded deadline",
-                ));
+                // Keep an incomplete scan conservative, as on Linux.
+                return Ok(true);
             }
             if member <= 0 || member == pid as libc::pid_t {
                 continue;
@@ -1213,7 +1244,7 @@ mod unix {
     }
 
     /// Stop remaining jobs while the leader is still unreaped. Never reap any group member during this attempt.
-    pub fn terminate_group(pid: u32) -> GroupTermination {
+    pub(super) fn terminate_group(pid: u32) -> GroupTermination {
         terminate_group_with_probe(pid, |deadline| group_has_live_members(pid, deadline))
     }
 

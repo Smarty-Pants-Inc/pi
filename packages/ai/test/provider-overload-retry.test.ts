@@ -295,7 +295,8 @@ const eligibleFailures: FailureCase[] = [
 	},
 	{
 		name: "HTTP 529 with a generic code",
-		error: { ...genericError, status: 529 },
+		// Avoid "upstream request failed", now independently retryable (#10920).
+		error: { ...genericError, message: "Request rejected", status: 529 },
 		overload: true,
 		// 529 is not an ordinary retry status; the ordinary policy is deliberately unchanged.
 		retryable: false,
@@ -731,7 +732,7 @@ describe("OpenAI-compatible midstream overload classification", () => {
 
 	// smarty-dev#16938: transport errors keep their ordinary classification without gaining midstream allowances.
 	it.each([
-		{ text: "ETIMEDOUT", retryable: false },
+		{ text: "ETIMEDOUT", retryable: true },
 		{ text: "timeout", retryable: true },
 		{ text: "ECONNRESET", retryable: true },
 		{ text: "fetch failed", retryable: true },
