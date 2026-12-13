@@ -3257,6 +3257,9 @@ export class AgentSession {
 			}
 			this._checkInputAdmission();
 			options.beforeDispatch?.();
+			// Custom triggers have no user message_start. Reset only for a new run,
+			// not for the retries and continuations inside _runAgentPrompt.
+			this._overflowRecoveryAttempted = false;
 			await this._runAgentPrompt(
 				messages,
 				options.promptToken,
@@ -6476,19 +6479,19 @@ export class AgentSession {
 	 * supplies a custom result.
 	 *
 	 * @param assistantMessage The assistant message to check
-	 * @param skipAbortedCheck If false, include aborted messages (for pre-prompt check). Default: true
+	 * @param afterRun False during preflight for a new prompt or custom trigger.
 	 * @returns A continuation decision, or an explicit failed/aborted outcome that blocks a pending prompt.
 	 */
 	private async _checkCompaction(
 		assistantMessage: AssistantMessage,
-		skipAbortedCheck = true,
+		afterRun = true,
 		toolResults: AgentMessage[] = [],
 	): Promise<CompactionOutcome> {
 		const settings = this.settingsManager.getCompactionSettings(this.model);
 		if (!settings.enabled) return false;
 
-		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
-		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
+		// Only preflight checks include aborted responses.
+		if (afterRun && assistantMessage.stopReason === "aborted") return false;
 
 		// Skip overflow check if the message came from a different model.
 		// This handles the case where user switched from a smaller-context model (e.g. opus)
@@ -6565,6 +6568,10 @@ export class AgentSession {
 			}
 
 			if (this._overflowRecoveryAttempted) {
+				// The retry limit stops the previous run, not the next input. Compact once for
+				// that input without omitting another response or retrying the old request.
+				if (!afterRun) return this._runAutoCompaction("overflow", false);
+
 				const errorMessage = contextOverflow
 					? "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
 					: "Truncated response recovery failed after one compact-and-retry attempt.";
