@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
+import { retainSessionExportFixture } from "../../../scripts/coding-agent-test-traces.ts";
 import { MAX_MATERIALIZED_EXPORT_BYTES, prepareExportValueForJson } from "../src/core/export-limits.ts";
 import { exportSessionToJsonl, serializeSessionBranch } from "../src/core/session-export.ts";
 import { copyEntry, type EntryLocation, isColdEntry, toColdEntry } from "../src/core/session-lazy-entries.ts";
@@ -284,6 +285,7 @@ describe("session export serialization", () => {
 		vi.useRealTimers();
 		// Real cleanup, confined to this test's own scratch root under the private TMPDIR.
 		expect(testRoot.startsWith(join(tmpdir(), "pi-session-export-serialization-"))).toBe(true);
+		retainSessionExportFixture(testRoot);
 		realFs.rmSync!(testRoot, { recursive: true, force: true });
 		expect(fs.existsSync(testRoot)).toBe(false);
 	});

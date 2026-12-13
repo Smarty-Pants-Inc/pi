@@ -2,16 +2,66 @@
 import fs, { type NoParamCallback, type PathLike, type RmOptions } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+
+const checkout = fs.realpathSync(resolve(import.meta.dirname, ".."));
+// Match ancestor discovery in the resource loader and package manager, including linked worktrees.
+const projectMarkers = [
+	".git",
+	".pi",
+	".agents/skills",
+	"AGENTS.override.md",
+	"AGENTS.md",
+	"AGENTS.MD",
+	"CLAUDE.md",
+	"CLAUDE.MD",
+];
+
+function containsPath(parent: string, child: string): boolean {
+	const path = relative(parent, child);
+	return !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`);
+}
+
+function checkTraceParent(base: string): void {
+	if (containsPath(checkout, base) || containsPath(base, checkout)) {
+		throw new Error(`PI_TEST_TRACE_DIR must be separate from the checkout: ${base}`);
+	}
+	for (let dir = base; ; dir = dirname(dir)) {
+		for (const marker of projectMarkers) {
+			const path = join(dir, marker);
+			// Creating a missing parent must not itself introduce a discovery marker.
+			if (containsPath(path, base) || fs.lstatSync(path, { throwIfNoEntry: false })) {
+				throw new Error(`PI_TEST_TRACE_DIR would inherit project resources from ${path}`);
+			}
+		}
+		if (dirname(dir) === dir) return;
+	}
+}
 
 // No exit hook or final copy: a killed worker must already be writing to the kept path.
 export function createTestTraceRoot(prefix: string): string {
-	const base = resolve(process.env.PI_TEST_TRACE_DIR || tmpdir());
-	fs.mkdirSync(base, { recursive: true, mode: 0o700 });
-	const root = fs.mkdtempSync(join(fs.realpathSync(base), prefix));
-	console.warn(`Pi test trace root: ${root}`);
-	return root;
+	const base = process.env.PI_TEST_TRACE_DIR || join(dirname(checkout), ".pi-test-traces");
+	try {
+		if (!isAbsolute(base)) throw new Error("PI_TEST_TRACE_DIR must be absolute");
+		checkTraceParent(base);
+		// Check symlinked ancestors before creating even a missing suffix in the checkout.
+		let existing = resolve(base);
+		while (dirname(existing) !== existing && !fs.lstatSync(existing, { throwIfNoEntry: false })) {
+			existing = dirname(existing);
+		}
+		const physical = resolve(fs.realpathSync(existing), relative(existing, base));
+		if (physical !== base) checkTraceParent(physical);
+		fs.mkdirSync(physical, { recursive: true, mode: 0o700 });
+		const root = fs.mkdtempSync(join(physical, prefix));
+		console.warn(`Pi test trace root: ${root}`);
+		return root;
+	} catch (cause) {
+		throw new Error(
+			`Cannot keep Pi test traces in ${base}. Set PI_TEST_TRACE_DIR to an isolated permanent directory. ${cause}`,
+			{ cause },
+		);
+	}
 }
 
 // Pi records pi.unsent-input entries in the session itself. Also keep standalone journals,
@@ -43,6 +93,18 @@ function containsTrace(input: PathLike, runRoot?: string): boolean {
 		}
 	}
 	return false;
+}
+
+/** Only the export serialization fixture requires its original scratch name to disappear. */
+export function retainSessionExportFixture(path: string): void {
+	if (!containsTrace(path, tmpdir())) return;
+	// Reserve a private destination exclusively. A collision or cross-device rename must abort teardown.
+	const reservation = join(tmpdir(), `kept-${basename(path)}`);
+	fs.mkdirSync(reservation, { mode: 0o700 });
+	const target = join(reservation, "fixture");
+	if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error(`Refusing to overwrite ${target}`);
+	fs.renameSync(path, target);
+	console.warn(`TEST_TRACE_KEPT: ${target}`);
 }
 
 function keepTraceTree(path: PathLike, runRoot?: string): boolean {
