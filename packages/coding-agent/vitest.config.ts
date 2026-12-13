@@ -10,8 +10,8 @@ export default mergeConfig(
 			environment: "node",
 			setupFiles: ["./test/package-cwd.ts"],
 			// Forge has two vCPUs; Vitest's default reserves one and serializes all files.
-			// Keep local worker selection unchanged and retain per-file isolation in CI.
-			maxWorkers: process.env.CI ? 2 : undefined,
+			// Only cap standalone runs. Projects in the root pool must share its worker count.
+			maxWorkers: process.env.CI && process.cwd() === import.meta.dirname ? 2 : undefined,
 			testTimeout: 30000,
 			// Tests run offline by default; opt in with allowNetwork() from test/test-network-env.ts.
 			env: { PI_OFFLINE: "1" },
