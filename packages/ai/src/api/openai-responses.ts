@@ -279,6 +279,19 @@ export const streamSimple: StreamFunction<"openai-responses", SimpleStreamOption
 		...buildBaseOptions(model, context, options, options?.apiKey),
 		toolChoice: options?.toolChoice,
 	} satisfies OpenAIResponsesOptions;
+	// The context margin can drive the estimate below the provider minimum even
+	// when the caller allows it. Keep the floor only within the original ceilings.
+	if (
+		model.inputLimits?.maxInputTokens !== undefined &&
+		base.maxTokens !== undefined &&
+		base.maxTokens < OPENAI_RESPONSES_MIN_OUTPUT_TOKENS
+	) {
+		base.maxTokens = Math.min(
+			options?.maxTokens ?? model.maxTokens,
+			model.maxTokens,
+			OPENAI_RESPONSES_MIN_OUTPUT_TOKENS,
+		);
+	}
 	const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined;
 	const reasoningEffort = clampedReasoning === "off" ? undefined : clampedReasoning;
 
