@@ -232,6 +232,7 @@ export type AgentSessionEvent =
 			aborted: boolean;
 			willRetry: boolean;
 			errorMessage?: string;
+			failureCause?: SessionBeforeCompactResult["nativeFailure"];
 	  }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
@@ -429,6 +430,23 @@ function getNextCycleIndex(
 	return direction === "forward" ? (currentIndex + 1) % length : (currentIndex - 1 + length) % length;
 }
 
+class NativeCompactionError extends Error {
+	readonly failureCause: NonNullable<SessionBeforeCompactResult["nativeFailure"]>;
+
+	constructor(code: NonNullable<SessionBeforeCompactResult["nativeFailure"]>) {
+		// Untyped extensions cannot put arbitrary text on the failure event.
+		const cause = code === "native_refused" || code === "owner_failed" ? code : "invalid_native_result";
+		super(
+			{
+				native_refused: "Native compaction was refused.",
+				owner_failed: "The native compaction owner failed.",
+				invalid_native_result: "Native compaction returned an invalid result.",
+			}[cause],
+		);
+		this.failureCause = cause;
+	}
+}
+
 export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
@@ -442,6 +460,7 @@ export class AgentSession {
 	private _isAgentRunActive = false;
 	private _promptPreflightCount = 0;
 	private _agentRunAbortRequested = false;
+	private _nativeCompactionFailed = false;
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
 
@@ -2004,6 +2023,7 @@ export class AgentSession {
 	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
+		this._nativeCompactionFailed = false;
 		let messages: AgentMessage[];
 		try {
 			messages = await this._prepareRun(trigger);
@@ -2028,7 +2048,9 @@ export class AgentSession {
 		this._pendingToolNames.clear();
 		try {
 			await this.agent.prompt(messages);
-			while (!this._agentRunAbortRequested) {
+			// The low-level agent turns preparation errors into assistant messages. Do not
+			// retry, compact that error again, or drain queued input after a native failure.
+			while (!this._agentRunAbortRequested && !this._nativeCompactionFailed) {
 				if (await this._handlePostAgentRun()) {
 					if (this._agentRunAbortRequested) break;
 					await this.agent.continue();
@@ -2038,6 +2060,9 @@ export class AgentSession {
 				if (this._agentRunAbortRequested) break;
 				await this.agent.continue();
 			}
+		} catch (error) {
+			// A post-run compaction failure has already been reported by compaction_end.
+			if (!(error instanceof NativeCompactionError)) throw error;
 		} finally {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = undefined;
@@ -3051,6 +3076,12 @@ export class AgentSession {
 					throw new Error("Compaction cancelled");
 				}
 
+				if (result?.nativeFailure !== undefined) {
+					this._compactionAbortController.signal.throwIfAborted();
+					fromExtension = true;
+					throw new NativeCompactionError(result.nativeFailure);
+				}
+
 				if (result?.compaction) {
 					extensionCompaction = result.compaction;
 					fromExtension = true;
@@ -3131,7 +3162,8 @@ export class AgentSession {
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			const aborted = this._compactionAbortController.signal.aborted || cancelledByExtension;
-			const errorMessage = aborted ? undefined : `Compaction failed: ${message}`;
+			const failure = !aborted && error instanceof NativeCompactionError ? error : undefined;
+			const errorMessage = aborted ? undefined : (failure?.message ?? `Compaction failed: ${message}`);
 			this._clearManualCompactionState();
 			this._emit({
 				type: "compaction_end",
@@ -3140,6 +3172,7 @@ export class AgentSession {
 				aborted,
 				willRetry: false,
 				errorMessage,
+				...(failure && { failureCause: failure.failureCause }),
 			});
 			await this._emitSessionCompactFailed({
 				reason: "manual",
@@ -3379,6 +3412,12 @@ export class AgentSession {
 					throw new Error("Compaction cancelled");
 				}
 
+				if (reason === "threshold" && extensionResult?.nativeFailure !== undefined) {
+					abortController.signal.throwIfAborted();
+					fromExtension = true;
+					throw new NativeCompactionError(extensionResult.nativeFailure);
+				}
+
 				if (extensionResult?.compaction) {
 					extensionCompaction = extensionResult.compaction;
 					fromExtension = true;
@@ -3455,11 +3494,12 @@ export class AgentSession {
 			const message = error instanceof Error ? error.message : "compaction failed";
 			const aborted = abortController?.signal.aborted === true || cancelledByExtension;
 			if (started) {
+				const failure = !aborted && error instanceof NativeCompactionError ? error : undefined;
 				const errorMessage = aborted
 					? undefined
 					: reason === "overflow"
 						? `Context overflow recovery failed: ${message}`
-						: `Auto-compaction failed: ${message}`;
+						: (failure?.message ?? `Auto-compaction failed: ${message}`);
 				this._emit({
 					type: "compaction_end",
 					reason,
@@ -3467,6 +3507,7 @@ export class AgentSession {
 					aborted,
 					willRetry: false,
 					errorMessage,
+					...(failure && { failureCause: failure.failureCause }),
 				});
 				await this._emitSessionCompactFailed({
 					reason,
@@ -3475,6 +3516,10 @@ export class AgentSession {
 					willRetry: false,
 					fromExtension,
 				});
+				if (failure) {
+					this._nativeCompactionFailed = true;
+					throw failure;
+				}
 			}
 			return false;
 		} finally {

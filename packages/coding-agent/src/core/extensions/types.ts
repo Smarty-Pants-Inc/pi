@@ -1560,6 +1560,8 @@ export interface SessionBeforeForkResult {
 export interface SessionBeforeCompactResult {
 	cancel?: boolean;
 	compaction?: CompactionResult;
+	/** The native owner failed this manual or threshold attempt. Return instead of cancel or compaction. */
+	nativeFailure?: "native_refused" | "owner_failed" | "invalid_native_result";
 }
 
 export interface SessionBeforeTreeResult {
