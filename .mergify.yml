@@ -25,13 +25,25 @@ queue_rules:
       - -draft
       - -label = hold
       - -title ~= (?i)do not land
-      - check-success = review/astra
+      # A v2 agent's PR (label v2-review) is decided by Paperclip Review instead of review/astra, as on
+      # smarty-dev and smarty-stack. Each PR has exactly one reviewer. Remove the label branch at cutover.
+      - or:
+          - and:
+              - -label = v2-review
+              - check-success = review/astra
+          - and:
+              - label = v2-review
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
       # Security passes run within 24 h after merge; only a review/security FAILURE (a live harm) holds (smarty-stack#126).
       # Upstream syncs (sync/upstream-*) queue like any PR; review/security runs after merge within 24 h (R-no-security-slips, smarty-dev#2264).
       - check-success = smarty-ci
       - -check-failure = smarty-ci
     merge_conditions:
       - -check-failure = review/security  # a failed security verdict refuses admission, label or not
+      # A FAILED Paperclip Review stops a v2-review PR's merge.
+      - or:
+          - -label = v2-review
+          - -check-failure = @smarty-boat-fixture-reviewbot22106/Paperclip Review
       - check-success = smarty-ci
       - -check-failure = smarty-ci
 
