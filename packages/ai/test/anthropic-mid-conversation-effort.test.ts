@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { type AnthropicOptions, stream } from "../src/api/anthropic-messages.ts";
 import { getModel, normalizeContext } from "../src/compat.ts";
-import type { AssistantMessage, Context, Model } from "../src/types.ts";
+import { hasApi } from "../src/models.ts";
+import { getBuiltinModels, getBuiltinProviders } from "../src/providers/all.ts";
+import type { Api, AssistantMessage, Context, Model } from "../src/types.ts";
 
 interface WireMessage {
 	role: string;
@@ -272,13 +274,29 @@ describe("Anthropic mid-conversation effort", () => {
 		}
 	});
 
-	it("gates Fable 5.2 like Fable 5.1 and keeps only fallbacks that accept per-message effort", () => {
+	it("gates Fable 5.2 like Fable 5.1 and sets no server-side fallback", () => {
 		const direct = getModel("anthropic", "claude-fable-5-2");
 		expect(direct.compat?.supportsMidConvoEffort).toBe(true);
 		expect(direct.compat?.supportsMidConvoSystemMessages).toBe(true);
 		expect(direct.thinkingLevelMap).toMatchObject({ xhigh: "xhigh", max: "max" });
-		// Opus 4.8 cannot take per-message effort, so it is dropped from Fable 5.2's fallbacks.
-		expect(direct.compat?.allowedFallbackModels?.map((fallback) => fallback.model)).toEqual(["claude-opus-5"]);
+		expect(direct.compat?.allowedFallbackModels).toBeUndefined();
 		expect(getModel("openrouter", "anthropic/claude-fable-5.2").compat?.supportsMidConvoEffort).toBe(true);
+	});
+});
+
+describe("Built-in server-side model fallback", () => {
+	// A provider refusal must reach the user, not be answered by another model, so no
+	// built-in catalog entry may turn on a server-side fallback by itself. A user can
+	// still opt in with `compat.allowedFallbackModels` in models.json.
+	it("is set on no model of any provider", () => {
+		const withFallbacks = getBuiltinProviders().flatMap((provider) => {
+			const models: Model<Api>[] = getBuiltinModels(provider);
+			return models.flatMap((model) =>
+				hasApi(model, "anthropic-messages") && model.compat?.allowedFallbackModels !== undefined
+					? [`${provider}/${model.id}`]
+					: [],
+			);
+		});
+		expect(withFallbacks).toEqual([]);
 	});
 });
