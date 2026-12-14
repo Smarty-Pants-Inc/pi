@@ -39,6 +39,7 @@ import type { AssistantMessage } from "../types.ts";
  */
 const OVERFLOW_PATTERNS = [
 	/prompt (?:is )?too long/i, // Anthropic and z.ai token overflow
+	/input length and `?max_tokens`? exceed context limit/i, // Anthropic: input + max_tokens above the window
 	/prompt exceeds max length/i, // z.ai CN endpoint token overflow
 	/(?<![a-z0-9_])request_too_large(?![a-z0-9_])/i, // Anthropic request byte-size error code, not a longer identifier
 	/decoded body exceeds \d+ bytes/i, // OpenCode Go request byte-size limit, sent as HTTP 400

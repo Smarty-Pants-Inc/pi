@@ -21,6 +21,10 @@ const CONTEXT_SAFETY_RATIO = 0.15;
 // output is capped at this size so an OpenRouter overcount still fits for a while before compaction.
 const MIN_OUTPUT_WITH_RATIO_MARGIN = 32768;
 const MIN_MAX_TOKENS = 1;
+// Providers that serve Claude natively over anthropic-messages. Their input count is the model's own,
+// so only the fixed margin is kept, as for Responses. The 15% margin is for OpenRouter's tokenizer
+// check (#10497) and still applies to every other anthropic-messages provider.
+const FIXED_MARGIN_ANTHROPIC_PROVIDERS = new Set(["anthropic", "cliproxyapi-anthropic"]);
 
 /** Fit maxTokens into the context window, leaving room for the input being counted higher than estimated. */
 export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptContext, maxTokens: number): number {
@@ -39,6 +43,9 @@ export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptCo
 		input <= inputLimit
 	) {
 		return Math.min(maxTokens, model.maxTokens, model.contextWindow - input);
+	}
+	if (model.api === "anthropic-messages" && FIXED_MARGIN_ANTHROPIC_PROVIDERS.has(model.provider)) {
+		return Math.min(maxTokens, Math.max(MIN_MAX_TOKENS, model.contextWindow - input - CONTEXT_SAFETY_TOKENS));
 	}
 	const margin = Math.max(CONTEXT_SAFETY_TOKENS, Math.ceil(input * CONTEXT_SAFETY_RATIO));
 	let room = model.contextWindow - input - margin;
