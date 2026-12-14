@@ -293,7 +293,8 @@ describe("user bash executor", () => {
 		expect(result.fullOutputError).toBeUndefined();
 	});
 
-	it("decides the result when the command ends, not after the file is closed", async () => {
+	// Fork PR #102: an abort while the file is closed reports cancellation; late output still stays out.
+	it("reports an abort during the file close and keeps output from after the command ends out", async () => {
 		const controller = new AbortController();
 		const late = Buffer.from("late output\n");
 		let onLateData: ((data: Buffer) => void) | undefined;
@@ -315,7 +316,7 @@ describe("user bash executor", () => {
 			{ signal: controller.signal },
 		);
 
-		expect(result).toMatchObject({ exitCode: 7, cancelled: false, truncated: true });
+		expect(result).toMatchObject({ exitCode: undefined, cancelled: true, truncated: true });
 		expect(result.output).not.toContain("late output");
 		expect(readFileSync(result.fullOutputPath!, "utf-8")).toBe(LONG);
 	});

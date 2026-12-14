@@ -107,15 +107,16 @@ export async function executeBashWithOperations(
 			// after the log is closed, carrying the cap notice when the log omits output.
 			if (!options?.signal?.aborted) execError = { error };
 		}
-		// Descendant output and late aborts during log flush cannot change a completed command.
+		// Descendant output after the command ends stays out of the result and the log.
 		acceptingOutput = false;
-		const cancelled = options?.signal?.aborted ?? false;
 		const rest = pendingAnsi + decoder.decode();
 		pendingAnsi = "";
 		appendText(rest);
 		output.finish();
 		output.snapshot({ persistIfTruncated: true });
 		await output.closeTempFile();
+		// PR #102: an abort during the final log flush reports cancellation, not a successful exit.
+		const cancelled = options?.signal?.aborted ?? false;
 		const snapshot = output.snapshot();
 		let text = outputBytes ? truncateTail(outputChunks.join("")).content : snapshot.content;
 		const logTruncation = snapshot.fullOutputTruncation;
