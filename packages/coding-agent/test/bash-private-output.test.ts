@@ -204,6 +204,7 @@ describe("portable bash full output files", () => {
 		});
 	}
 
+	// Upstream #12461 deliberately reports the real exit here: after exec finishes, a late abort cancels nothing.
 	it("keeps a completed command's exit status when aborted during the final full-output flush", async () => {
 		const controller = new AbortController();
 		const text = "fake row\n".repeat(3000);
