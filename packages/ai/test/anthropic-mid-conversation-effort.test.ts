@@ -299,4 +299,47 @@ describe("Built-in server-side model fallback", () => {
 		});
 		expect(withFallbacks).toEqual([]);
 	});
+
+	it("ends a refused turn of a built-in model with the refusal error and requests no fallback", async () => {
+		let body: { fallbacks?: unknown } | undefined;
+		let betaHeader: string | null | undefined;
+		const result = await stream(
+			getModel("anthropic", "claude-fable-5-2"),
+			normalizeContext({ messages: [user("one", 1)] }),
+			{
+				apiKey: "test-key",
+				cacheRetention: "none",
+				maxRetries: 0,
+				fetch: async (input, init) => {
+					const request = input instanceof Request ? input : new Request(input, init);
+					betaHeader = request.headers.get("anthropic-beta");
+					body = (await request.json()) as { fallbacks?: unknown };
+					return refusedResponse();
+				},
+			},
+		).result();
+
+		expect(body).toBeDefined();
+		expect(body?.fallbacks).toBeUndefined();
+		expect(String(betaHeader)).not.toContain("server-side-fallback");
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe("The model refused to complete the request");
+		expect(result.content).toEqual([]);
+		expect(result.responseModel).toBeUndefined();
+	});
 });
+
+function refusedResponse(): Response {
+	const events = [
+		{
+			type: "message_start",
+			message: { id: "msg_refused", model: "claude-fable-5-2", usage: { input_tokens: 1, output_tokens: 0 } },
+		},
+		{ type: "message_delta", delta: { stop_reason: "refusal" }, usage: { output_tokens: 0 } },
+		{ type: "message_stop" },
+	];
+	return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+		status: 200,
+		headers: { "content-type": "text/event-stream" },
+	});
+}
