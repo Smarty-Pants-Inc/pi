@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed OpenAI Responses refusals arriving as ordinary text answers: a message with refusal content now ends with `stopReason: "error"`, `rawStopReason: "refusal"` and "The model refused to complete the request", like Anthropic refusals
+
 ## [1.10.0] - 2026-12-11
 
 ### Added

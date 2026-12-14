@@ -627,7 +627,8 @@ ${UPDATE_SUMMARIZATION_INSTRUCTIONS}`;
 
 /**
  * Returns an error message when a summarization response cannot safely be persisted.
- * A length stop contains partial text and must not become a session checkpoint.
+ * A length stop contains partial text and must not become a session checkpoint. Neither may an empty
+ * generation: headings and file lists added later would make it look like a summary.
  */
 export function getSummarizationFailure(response: AssistantMessage, label: string): string | undefined {
 	if (response.stopReason === "error") {
@@ -635,6 +636,14 @@ export function getSummarizationFailure(response: AssistantMessage, label: strin
 	}
 	if (response.stopReason === "length") {
 		return `${label} failed: generation hit the token cap and the summary is incomplete`;
+	}
+	// A tool call keeps its own, more specific rejection in the callers.
+	if (
+		response.stopReason === "stop" &&
+		response.content.every((block) => block.type !== "toolCall") &&
+		contentText(response.content).trim() === ""
+	) {
+		return `${label} failed: the model returned an empty summary`;
 	}
 	return undefined;
 }

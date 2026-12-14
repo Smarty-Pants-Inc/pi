@@ -18,6 +18,7 @@
 - Fixed Markdown links to relative or absolute file paths being styled as clickable but doing nothing; existing files now open as `file://` links (resolved against the session cwd, line suffixes dropped) and other unopenable links render as plain text with their target
 - Fixed self-rendered tool rows (the `edit` tool) building their lines again on every frame, which made the whole transcript compare and copy them: an unchanged row returns the same lines ([#13060](https://github.com/earendil-works/pi/pull/13060))
 - Fixed cached colors going stale after a theme change in an editor or dialog that was hidden at the time (restored after `/settings` or a covered extension dialog), after previewing a theme that fails to load, and when the theme file changes while a `session_start` dialog is open ([#13061](https://github.com/earendil-works/pi/pull/13061))
+- Fixed compaction and branch summaries saving an empty generation as the summary: a summary with no model-written text now fails (headings and file lists added afterwards made it look non-blank), as does a refused one
 
 ## [1.10.0] - 2026-12-11
 
