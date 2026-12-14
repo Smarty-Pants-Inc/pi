@@ -21,13 +21,19 @@ const CONTEXT_SAFETY_RATIO = 0.15;
 // output is capped at this size so an OpenRouter overcount still fits for a while before compaction.
 const MIN_OUTPUT_WITH_RATIO_MARGIN = 32768;
 const MIN_MAX_TOKENS = 1;
+// coding-agent's compaction trigger counts input not covered by provider usage at chars/4.
+const COMPACTION_TRIGGER_CHARS_PER_TOKEN = 4;
 
 /** Fit maxTokens into the context window, leaving room for the input being counted higher than estimated. */
 export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptContext, maxTokens: number): number {
 	if (model.contextWindow <= 0) return Math.max(MIN_MAX_TOKENS, maxTokens);
-	const input = estimateContextTokens(context).tokens;
-	// Responses counts the actual input. A proportional margin needlessly shrinks long-context answers (#354).
-	if (model.api === "openai-responses" || model.api === "azure-openai-responses") {
+	const anthropic = isAnthropicWithFixedMargin(model);
+	// After a compaction or a resume no provider usage applies. Counting that input at the trigger's chars/4
+	// instead of chars/3.5 keeps the estimate from passing the trigger and starving output before it.
+	const input = estimateContextTokens(context, anthropic ? COMPACTION_TRIGGER_CHARS_PER_TOKEN : undefined).tokens;
+	// Responses and Anthropic count the actual input. A proportional margin needlessly shrinks long-context
+	// answers (#354), and for Claude near a 1M window it held output at 32,768 until compaction.
+	if (anthropic || model.api === "openai-responses" || model.api === "azure-openai-responses") {
 		return Math.min(maxTokens, Math.max(MIN_MAX_TOKENS, model.contextWindow - input - CONTEXT_SAFETY_TOKENS));
 	}
 	const margin = Math.max(CONTEXT_SAFETY_TOKENS, Math.ceil(input * CONTEXT_SAFETY_RATIO));
@@ -36,6 +42,13 @@ export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptCo
 		room = Math.min(MIN_OUTPUT_WITH_RATIO_MARGIN, model.contextWindow - input - CONTEXT_SAFETY_TOKENS);
 	}
 	return Math.min(maxTokens, Math.max(MIN_MAX_TOKENS, room));
+}
+
+/** Anthropic Messages, except through OpenRouter, whose own tokenizer check needs the 15% margin (#10497). */
+function isAnthropicWithFixedMargin(model: Model<Api>): boolean {
+	return (
+		model.api === "anthropic-messages" && model.provider !== "openrouter" && !model.baseUrl.includes("openrouter.ai")
+	);
 }
 
 function resolveMaxTokens(model: Model<Api>, context: TranscriptContext, requested?: number): number | undefined {

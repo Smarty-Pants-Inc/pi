@@ -35,26 +35,29 @@ function estimateTextAndImageContentChars(content: string | Array<TextContent | 
 	return chars;
 }
 
-export function estimateTextTokens(text: string): number {
-	return Math.ceil(text.length / CHARS_PER_TOKEN);
+export function estimateTextTokens(text: string, charsPerToken = CHARS_PER_TOKEN): number {
+	return Math.ceil(text.length / charsPerToken);
 }
 
-export function estimateTextAndImageContentTokens(content: string | Array<TextContent | ImageContent>): number {
-	return Math.ceil(estimateTextAndImageContentChars(content) / CHARS_PER_TOKEN);
+export function estimateTextAndImageContentTokens(
+	content: string | Array<TextContent | ImageContent>,
+	charsPerToken = CHARS_PER_TOKEN,
+): number {
+	return Math.ceil(estimateTextAndImageContentChars(content) / charsPerToken);
 }
 
-export function estimateMessageTokens(message: Message): number {
+export function estimateMessageTokens(message: Message, charsPerToken = CHARS_PER_TOKEN): number {
 	let chars = 0;
 
 	if (message.role === "system") {
 		return (
-			estimateTextTokens(getSystemMessageText(message)) +
-			estimateToolsTokens(message.toolsAdded) +
-			estimateToolsTokens(message.toolsRemoved)
+			estimateTextTokens(getSystemMessageText(message), charsPerToken) +
+			estimateToolsTokens(message.toolsAdded, charsPerToken) +
+			estimateToolsTokens(message.toolsRemoved, charsPerToken)
 		);
 	}
-	if (message.role === "user") return estimateTextAndImageContentTokens(message.content);
-	if (message.role === "toolResult") return estimateTextAndImageContentTokens(message.content);
+	if (message.role === "user") return estimateTextAndImageContentTokens(message.content, charsPerToken);
+	if (message.role === "toolResult") return estimateTextAndImageContentTokens(message.content, charsPerToken);
 
 	for (const block of message.content) {
 		if (block.type === "text") {
@@ -65,7 +68,7 @@ export function estimateMessageTokens(message: Message): number {
 			chars += block.name.length + safeJsonStringify(block.arguments).length;
 		}
 	}
-	return Math.ceil(chars / CHARS_PER_TOKEN);
+	return Math.ceil(chars / charsPerToken);
 }
 
 function getLastAssistantUsageInfo(messages: readonly Message[]): { usage: Usage; index: number } | undefined {
@@ -94,24 +97,28 @@ function getLastAssistantUsageInfo(messages: readonly Message[]): { usage: Usage
 	return usageInfo;
 }
 
-export function estimateContextTokens(context: TranscriptContext | readonly Message[]): ContextUsageEstimate {
+/** `charsPerToken` sets the rate for the part not covered by provider usage (default 3.5). */
+export function estimateContextTokens(
+	context: TranscriptContext | readonly Message[],
+	charsPerToken = CHARS_PER_TOKEN,
+): ContextUsageEstimate {
 	const messages = "messages" in context ? context.messages : context;
 	const usageInfo = getLastAssistantUsageInfo(messages);
 	if (usageInfo) {
 		const usageTokens = calculateContextTokens(usageInfo.usage);
 		let trailingTokens = 0;
 		for (let i = usageInfo.index + 1; i < messages.length; i++) {
-			trailingTokens += estimateMessageTokens(messages[i]);
+			trailingTokens += estimateMessageTokens(messages[i], charsPerToken);
 		}
 		return { tokens: usageTokens + trailingTokens, usageTokens, trailingTokens, lastUsageIndex: usageInfo.index };
 	}
 
 	let tokens = 0;
-	for (const message of messages) tokens += estimateMessageTokens(message);
+	for (const message of messages) tokens += estimateMessageTokens(message, charsPerToken);
 	return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
 }
 
-function estimateToolsTokens(tools: readonly unknown[] | undefined): number {
+function estimateToolsTokens(tools: readonly unknown[] | undefined, charsPerToken: number): number {
 	if (!tools || tools.length === 0) return 0;
-	return estimateTextTokens(safeJsonStringify(tools));
+	return estimateTextTokens(safeJsonStringify(tools), charsPerToken);
 }
