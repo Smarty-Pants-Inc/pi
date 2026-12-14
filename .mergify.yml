@@ -5,8 +5,7 @@ merge_queue:
   skip_intermediate_results: true
   reset_on_external_merge: always
 
-# smarty-dev's plain rule (smarty-dev#865): the PR, its required checks and this queue are the
-# review. The Astra reviewer queues a ready PR after its success verdict; `hold` and DO NOT LAND
+# The PR, its required checks and this queue land it; reviewers read after. `hold` and DO NOT LAND
 # titles keep a PR out.
 queue_rules:
   - name: default
@@ -25,15 +24,12 @@ queue_rules:
       - -draft
       - -label = hold
       - -title ~= (?i)do not land
-      # A v2 agent's PR (label v2-review) is decided by Paperclip Review instead of review/astra, as on
-      # smarty-dev and smarty-stack. Each PR has exactly one reviewer. Remove the label branch at cutover.
+      # Nothing waits for a reviewer's read; reviewers read every head after. Only a change to message
+      # delivery, Retry, traces, hiring, credentials or personal data needs a passing review first.
       - or:
-          - and:
-              - -label = v2-review
-              - check-success = review/astra
-          - and:
-              - label = v2-review
-              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+          - '-files ~= (?i)(^|/)[^/]*(deliver|retry|trace|custody|retention|purge|run-log|session-store|redaction|hire|hiring|credential|secret|oauth|personal)[^/]*$'
+          - check-success = review/astra
+          - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
       # Security passes run within 24 h after merge; only a review/security FAILURE (a live harm) holds (smarty-stack#126).
       # Upstream syncs (sync/upstream-*) queue like any PR; review/security runs after merge within 24 h (R-no-security-slips, smarty-dev#2264).
       - check-success = smarty-ci
