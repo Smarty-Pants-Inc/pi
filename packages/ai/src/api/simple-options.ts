@@ -21,11 +21,21 @@ const CONTEXT_SAFETY_RATIO = 0.15;
 // output is capped at this size so an OpenRouter overcount still fits for a while before compaction.
 const MIN_OUTPUT_WITH_RATIO_MARGIN = 32768;
 const MIN_MAX_TOKENS = 1;
+// coding-agent's compaction trigger counts input not covered by provider usage at chars/4.
+const COMPACTION_TRIGGER_CHARS_PER_TOKEN = 4;
 
 /** Fit maxTokens into the context window, leaving room for the input being counted higher than estimated. */
 export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptContext, maxTokens: number): number {
 	if (model.contextWindow <= 0) return Math.max(MIN_MAX_TOKENS, maxTokens);
-	const input = estimateContextTokens(context).tokens;
+	const anthropic = isAnthropicWithFixedMargin(model);
+	// After a compaction or a resume no provider usage applies. Counting that input at the trigger's chars/4
+	// instead of chars/3.5 keeps the estimate from passing the trigger and starving output before it.
+	const input = estimateContextTokens(context, anthropic ? COMPACTION_TRIGGER_CHARS_PER_TOKEN : undefined).tokens;
+	// Anthropic counts the actual input. A proportional margin held Claude near a 1M window at 32,768 output
+	// until compaction.
+	if (anthropic) {
+		return Math.min(maxTokens, Math.max(MIN_MAX_TOKENS, model.contextWindow - input - CONTEXT_SAFETY_TOKENS));
+	}
 	// A host-enforced Responses input budget already reserves the output window.
 	// Keep the caller's ceiling before the proportional margin loses that information.
 	const inputLimit = model.inputLimits?.maxInputTokens;
@@ -46,6 +56,13 @@ export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptCo
 		room = Math.min(MIN_OUTPUT_WITH_RATIO_MARGIN, model.contextWindow - input - CONTEXT_SAFETY_TOKENS);
 	}
 	return Math.min(maxTokens, Math.max(MIN_MAX_TOKENS, room));
+}
+
+/** Anthropic Messages, except through OpenRouter, whose own tokenizer check needs the 15% margin (#10497). */
+function isAnthropicWithFixedMargin(model: Model<Api>): boolean {
+	return (
+		model.api === "anthropic-messages" && model.provider !== "openrouter" && !model.baseUrl.includes("openrouter.ai")
+	);
 }
 
 export function resolveSamplingParams(
