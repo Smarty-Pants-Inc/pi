@@ -99,6 +99,13 @@
         {"model":{"id":"openai/gpt-6.3-astra","name":"GPT-6.3 Astra","api":"anthropic-messages","baseUrl":"https://ai-gateway.vercel.sh","provider":"vercel-ai-gateway","reasoning":true,"input":["text","image"],"compat":{"allowEmptySignature":true},"cost":{"input":8,"output":40,"cacheRead":0.4,"cacheWrite":10,"tiers":[{"inputTokensAbove":272000,"input":16,"output":60,"cacheRead":0.8,"cacheWrite":20}]},"contextWindow":1050000,"maxTokens":128000,"thinkingLevelMap":{"xhigh":"xhigh"},"inputLimits":{"images":{"resize":{"maxWidth":2000,"maxHeight":2000,"maxBytes":4718592,"jpegQuality":80}}},"type":"chat"},"digest":"sha256-b0c0d0519f34df986d4c45dfaef32324280f4fe38bbd98145168d31c8f4a0e0b"},
         {"model":{"id":"openai/gpt-6.3-astra-fast","name":"GPT-6.3 Astra (Fast)","api":"anthropic-messages","baseUrl":"https://ai-gateway.vercel.sh","provider":"vercel-ai-gateway","reasoning":true,"input":["text","image"],"compat":{"allowEmptySignature":true},"cost":{"input":16,"output":80,"cacheRead":0.8,"cacheWrite":20,"tiers":[{"inputTokensAbove":272000,"input":32,"output":120,"cacheRead":1.6,"cacheWrite":40}]},"contextWindow":1050000,"maxTokens":128000,"thinkingLevelMap":{"xhigh":"xhigh"},"inputLimits":{"images":{"resize":{"maxWidth":2000,"maxHeight":2000,"maxBytes":4718592,"jpegQuality":80}}},"type":"chat"},"digest":"sha256-05ca2b02e5a7a9af23c6b00d53d8ee1b147e8a4131cf6e054447f4edf63fa98a"}
       ]
+    },
+    {
+      "url": "https://github.com/Smarty-Pants-Inc/pi/blob/922e226ea947ad9cee2f5601368330f1b4cd757b/packages/ai/catalog/providers/anthropic.ts",
+      "records": [
+        {"model":{"provider":"anthropic","type":"chat","id":"claude-fable-5","compat":{"forceAdaptiveThinking":true,"supportsMidConvoSystemMessages":true,"supportsMidConvoToolChanges":true,"supportsStrictTools":true}},"digest":"sha256-5158e2e1e675d2e7dcd34c08dc4a699cc961c90a3dbae7432c9dbd8d65c7a443"},
+        {"model":{"provider":"anthropic","type":"chat","id":"claude-fable-5-2","compat":{"forceAdaptiveThinking":true,"supportsMidConvoEffort":true,"supportsMidConvoSystemMessages":true,"supportsMidConvoToolChanges":true,"supportsStrictTools":true}},"digest":"sha256-561e2a38725dc26eb9e453f669120d83964b5b87313a86e0264fbfaf5a6fd3e8"}
+      ]
     }
   ]
 }
