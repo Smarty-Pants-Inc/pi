@@ -6,6 +6,7 @@ import { stream as streamAnthropic } from "../../ai/src/api/anthropic-messages.t
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { estimateProjectedContextTokens, estimateTokens } from "../src/core/compaction/compaction.ts";
+import { convertToLlm } from "../src/core/messages.ts";
 import { type SessionEntry, SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
@@ -61,7 +62,13 @@ function sse(answer: string, inputTokens: number): string {
  * counts every request itself and refuses one over the window with its own count.
  */
 async function localAnthropic(providerCharsPerToken = defaultCharsPerToken) {
-	const fixture = { baseUrl: "", exchanges: [] as Exchange[], errors: [] as string[] };
+	const fixture = {
+		baseUrl: "",
+		exchanges: [] as Exchange[],
+		errors: [] as string[],
+		/** Runs before the fixture answers a turn request, after it has counted it. */
+		beforeTurn: undefined as (() => Promise<void>) | undefined,
+	};
 	const server = createServer((request, response) => {
 		void (async () => {
 			if (request.method !== "POST" || request.url?.split("?")[0] !== "/v1/messages") {
@@ -91,6 +98,7 @@ async function localAnthropic(providerCharsPerToken = defaultCharsPerToken) {
 				return;
 			}
 			fixture.exchanges.push({ kind, status: 200, tokens });
+			if (kind === "turn") await fixture.beforeTurn?.();
 			response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
 			response.end(sse(kind === "summary" ? summaryText : answerText, tokens));
 		})().catch((error: unknown) => {
@@ -155,7 +163,8 @@ async function denseSession(
 		retry: { enabled: false },
 	});
 	const session = new AgentSession({
-		agent: new Agent({ streamFn, initialState: { model, systemPrompt: "Local probe", tools: [] } }),
+		// The session's converter, as in sdk.ts: the Agent's default drops session roles such as compactionSummary.
+		agent: new Agent({ streamFn, convertToLlm, initialState: { model, systemPrompt: "Local probe", tools: [] } }),
 		sessionManager: manager,
 		settingsManager: settings,
 		cwd: process.cwd(),
@@ -206,6 +215,12 @@ function estimate(manager: SessionManager): number {
 	return estimateProjectedContextTokens(manager.buildSessionProjection(), manager.getBranch()).tokens;
 }
 
+/** The calibrated estimate the compaction decisions use. */
+function decisionEstimate(manager: SessionManager): number {
+	return estimateProjectedContextTokens(manager.buildSessionProjection(), manager.getBranch(), { calibrate: true })
+		.tokens;
+}
+
 /** The index of the latest answer. */
 function indexOfAnswer(entries: SessionEntry[]): number {
 	return entries.findLastIndex(
@@ -223,6 +238,128 @@ afterEach(async () => {
 describe("provider-counted context over the real local Anthropic Messages boundary", () => {
 	// Live fault: 'prompt is too long: 1,191,032 > 1,000,000'; the local estimate fit, so the one
 	// recovery retried without a summary and the provider refused it again.
+	it("compacts before the one overflow retry when the local estimate of the kept tail fits", async () => {
+		const fixture = await localAnthropic();
+		// The keep budget covers the whole estimated history, so the ordinary plan summarizes nothing.
+		const { session, manager } = await denseSession(fixture.baseUrl, 9, 8000);
+		expect(estimate(manager)).toBeLessThan(contextWindow - reserveTokens);
+
+		await session.prompt("new request after dense history");
+
+		expect(fixture.errors).toEqual([]);
+		const entries = manager.getEntries();
+		const compactionIndex = entries.findIndex((entry) => entry.type === "compaction");
+		expect(compactionIndex).toBeGreaterThanOrEqual(0);
+		// One refusal, the summary (one request per summarized part), then the accepted retry.
+		expect(fixture.exchanges.map(({ kind, status }) => `${kind}:${status}`)).toEqual([
+			"turn:400",
+			...fixture.exchanges.slice(1, -1).map(() => "summary:200"),
+			"turn:200",
+		]);
+		expect(fixture.exchanges.length).toBeGreaterThan(2);
+		expect(fixture.exchanges[0].tokens).toBeGreaterThan(contextWindow);
+		expect(session.getLastAssistantText()).toBe(answerText);
+		expect(indexOfAnswer(entries)).toBeGreaterThan(compactionIndex);
+	});
+
+	// Review of #378: at the 2x calibration cap, a keep budget of half the calibrated total is the whole
+	// unscaled history in the planner's units, so the re-plan stayed empty and the retry was refused again.
+	it("summarizes before the overflow retry when calibrated usage hits the density cap", async () => {
+		// 1.5 chars per token: the provider counts 2.67x the chars/4 estimate, beyond the 2x cap.
+		const fixture = await localAnthropic(1.5);
+		const { session, manager, userIds } = await denseSession(fixture.baseUrl, 8, 8000, 0, 1200);
+		// The provider measures the history and reports its count as usage.
+		await session.prompt("warm up");
+		expect(fixture.exchanges).toEqual([{ kind: "turn", status: 200, tokens: expect.any(Number) }]);
+		const measured = fixture.exchanges[0].tokens;
+		expect(measured).toBeLessThan(contextWindow - reserveTokens);
+		// A repair edit after the measured response: the decision estimate is now calibrated, at the 2x cap.
+		manager.appendContextEdit(userIds[0], { content: [{ type: "text", text: "task 0 (edited)" }] });
+		session.agent.state.messages = manager.buildSessionContext().messages;
+		const charsOver4 = manager
+			.buildSessionProjection()
+			.messages.reduce((sum, message) => sum + estimateTokens(message), 0);
+		expect(decisionEstimate(manager)).toBe(2 * charsOver4);
+		expect(decisionEstimate(manager)).toBeLessThan(contextWindow - reserveTokens);
+		// Reported usage stays plain.
+		expect(estimate(manager)).toBe(charsOver4);
+		fixture.exchanges.length = 0;
+
+		// The new input takes the provider's count over the window. Omitting the largest tool result
+		// does not bring it back under, so only a summary can.
+		await session.prompt(`new request ${"y".repeat(7600)}`);
+
+		expect(fixture.errors).toEqual([]);
+		// One refusal, a real summary, then the accepted retry: no second refusal.
+		expect(fixture.exchanges.map(({ kind, status }) => `${kind}:${status}`)).toEqual([
+			"turn:400",
+			...fixture.exchanges.slice(1, -1).map(() => "summary:200"),
+			"turn:200",
+		]);
+		expect(fixture.exchanges.length).toBeGreaterThan(2);
+		const entries = manager.getEntries();
+		const compactionIndex = entries.findIndex((entry) => entry.type === "compaction");
+		expect(compactionIndex).toBeGreaterThanOrEqual(0);
+		const compaction = entries[compactionIndex];
+		if (compaction.type !== "compaction") throw new Error("expected a compaction entry");
+		expect(compaction.summary).toContain(summaryText);
+		// The new input alone exceeds the keep budget, so the kept tail starts at it (or the context-only
+		// entries just before it): every earlier message is summarized.
+		const firstKeptIndex = entries.findIndex((entry) => entry.id === compaction.firstKeptEntryId);
+		const newInputIndex = entries.findLastIndex((entry) => entry.type === "message" && entry.message.role === "user");
+		expect(firstKeptIndex).toBeGreaterThan(0);
+		expect(firstKeptIndex).toBeLessThanOrEqual(newInputIndex);
+		expect(entries.slice(firstKeptIndex, newInputIndex).every((entry) => entry.type !== "message")).toBe(true);
+		expect(session.getLastAssistantText()).toBe(answerText);
+		expect(indexOfAnswer(entries)).toBeGreaterThan(compactionIndex);
+	});
+
+	// Review 3/5 of #378: the re-plan counted a large earlier checkpoint toward its keep budget. The
+	// planner cannot cut that summary, so the budget covered all of the history it can cut, the re-plan
+	// stayed empty, and the one retry went out unsummarized and was refused again.
+	it("summarizes the history after a large earlier checkpoint before the overflow retry", async () => {
+		const fixture = await localAnthropic(2.6);
+		const { session, manager } = await denseSession(fixture.baseUrl, 4, 8000, 0, 1200);
+		await session.prompt("warm up");
+		expect(fixture.exchanges.map(({ kind, status }) => `${kind}:${status}`)).toEqual(["turn:200"]);
+		fixture.exchanges.length = 0;
+		// The earlier checkpoint summarized everything before the warm-up exchange, including the
+		// system prompt entry. Its summary dwarfs the history after it, which is all the planner can cut.
+		const warmUp = manager
+			.getEntries()
+			.findLast((entry) => entry.type === "message" && entry.message.role === "user");
+		if (!warmUp) throw new Error("expected the warm-up prompt");
+		manager.appendCompaction(`EARLIER_CHECKPOINT ${"s".repeat(20_000)}`, warmUp.id, 20_000);
+		session.agent.state.messages = manager.buildSessionContext().messages;
+		const input = `new request ${"y".repeat(4400)}`;
+		// Under the threshold by estimate (no compaction before the request), over half the usable window
+		// (the overflow re-plan applies); the provider counts it over the window.
+		expect(estimate(manager) + input.length / 4).toBeLessThan(contextWindow - reserveTokens);
+		expect(estimate(manager) + input.length / 4).toBeGreaterThan((contextWindow - reserveTokens) / 2);
+
+		await session.prompt(input);
+
+		expect(fixture.errors).toEqual([]);
+		// One refusal, a new summary, then the accepted retry: no second refusal.
+		expect(fixture.exchanges.map(({ kind, status }) => `${kind}:${status}`)).toEqual([
+			"turn:400",
+			...fixture.exchanges.slice(1, -1).map(() => "summary:200"),
+			"turn:200",
+		]);
+		expect(fixture.exchanges.length).toBeGreaterThan(2);
+		const entries = manager.getEntries();
+		const compactions = entries.filter((entry) => entry.type === "compaction");
+		expect(compactions).toHaveLength(2);
+		const latest = compactions[1];
+		if (latest.type !== "compaction") throw new Error("expected a compaction entry");
+		expect(latest.summary).toContain(summaryText);
+		// The new checkpoint summarizes post-checkpoint history: it keeps less than the earlier one did.
+		const firstKeptIndex = entries.findIndex((entry) => entry.id === latest.firstKeptEntryId);
+		expect(firstKeptIndex).toBeGreaterThan(entries.indexOf(warmUp));
+		expect(session.getLastAssistantText()).toBe(answerText);
+		expect(indexOfAnswer(entries)).toBeGreaterThan(entries.indexOf(latest));
+	});
+
 	it("still compacts an ordinary history after an explicit overflow", async () => {
 		const fixture = await localAnthropic();
 		const { session, manager } = await denseSession(fixture.baseUrl, 9, 200);
@@ -272,5 +409,142 @@ describe("provider-counted context over the real local Anthropic Messages bounda
 		]);
 		expect(fixture.exchanges.length).toBeGreaterThan(1);
 		expect(indexOfAnswer(entries)).toBeGreaterThan(compactionIndex);
+	});
+});
+
+// Live: a Main received 96 follow-ups at once. The pre-request threshold check estimated the context
+// without them, so the request went to the provider over its window and spent the one overflow recovery.
+describe("pre-request threshold check counts the fresh input", () => {
+	const threshold = contextWindow - reserveTokens;
+
+	function turnsAndSummaries(fixture: { exchanges: Exchange[] }): string[] {
+		return fixture.exchanges.map(({ kind, status }) => `${kind}:${status}`);
+	}
+
+	/**
+	 * A session with 4 dense exchanges, warmed up by one answered prompt: the system prompt is in the
+	 * history and the provider's count of it is the latest usage.
+	 */
+	async function warmSession(fixture: Awaited<ReturnType<typeof localAnthropic>>) {
+		const dense = await denseSession(fixture.baseUrl, 4, 2000);
+		await dense.session.prompt("warm up");
+		expect(turnsAndSummaries(fixture)).toEqual(["turn:200"]);
+		fixture.exchanges.length = 0;
+		return dense;
+	}
+
+	/** Chars of input that take `history` (estimated tokens) 300 tokens over the threshold. */
+	function overThreshold(history: number): number {
+		return (threshold - history + 300) * 4;
+	}
+
+	/** Asserts one compaction whose kept tail ends with `inputs`, the newest messages, answered after it. */
+	function expectCompactedBeforeInput(manager: SessionManager, inputs: string[]): void {
+		const entries = manager.getEntries();
+		const compactions = entries.filter((entry) => entry.type === "compaction");
+		expect(compactions).toHaveLength(1);
+		const userTexts = manager
+			.buildSessionProjection()
+			.messages.flatMap((message) =>
+				message.role === "user" && Array.isArray(message.content)
+					? [message.content.map((block) => (block.type === "text" ? block.text : "")).join("")]
+					: [],
+			);
+		expect(userTexts.slice(-inputs.length)).toEqual(inputs);
+		expect(indexOfAnswer(entries)).toBeGreaterThan(entries.indexOf(compactions[0]));
+	}
+
+	it("compacts before sending a prompt whose new input takes the context over the threshold", async () => {
+		const fixture = await localAnthropic();
+		const { session, manager } = await warmSession(fixture);
+		const history = estimate(manager);
+		expect(history).toBeLessThan(threshold);
+		// Over the threshold by estimate, under the window (so the local admission check passes); the
+		// provider counts denser than chars/4 and would refuse it.
+		const input = `new request ${"y".repeat(overThreshold(history))}`;
+		expect(history + input.length / 4).toBeGreaterThan(threshold);
+		expect(history + input.length / 4).toBeLessThan(contextWindow);
+
+		await session.prompt(input);
+
+		expect(fixture.errors).toEqual([]);
+		// The summary (one request per summarized part) precedes the only turn request: no refusal.
+		expect(turnsAndSummaries(fixture)).toEqual([
+			...fixture.exchanges.slice(0, -1).map(() => "summary:200"),
+			"turn:200",
+		]);
+		expect(fixture.exchanges.length).toBeGreaterThan(1);
+		expect(fixture.exchanges.at(-1)?.tokens).toBeLessThanOrEqual(threshold);
+		expectCompactedBeforeInput(manager, [input]);
+		expect(session.getLastAssistantText()).toBe(answerText);
+	});
+
+	it.each(["followUp", "steer"] as const)(
+		"compacts before sending a %s batch that takes the context over the threshold",
+		async (mode) => {
+			const fixture = await localAnthropic();
+			const { session, manager } = await warmSession(fixture);
+			if (mode === "followUp") session.setFollowUpMode("all");
+			else session.setSteeringMode("all");
+			// Hold the next answer until the whole batch is queued, as when 96 follow-ups arrive at once.
+			let release = () => {};
+			const released = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			let turnReceived = () => {};
+			const turn = new Promise<void>((resolve) => {
+				turnReceived = resolve;
+			});
+			fixture.beforeTurn = async () => {
+				fixture.beforeTurn = undefined;
+				turnReceived();
+				await released;
+			};
+			const run = session.prompt("short request");
+			await turn;
+			const history = estimate(manager);
+			expect(history).toBeLessThan(threshold);
+			const batchSize = 8;
+			const each = Math.ceil(overThreshold(history) / batchSize);
+			const batch = Array.from({ length: batchSize }, (_, index) => `${mode} ${index} ${"z".repeat(each)}`);
+			const batchTokens = batch.reduce((sum, text) => sum + text.length / 4, 0);
+			expect(history + batchTokens).toBeGreaterThan(threshold);
+			expect(history + batchTokens).toBeLessThan(contextWindow);
+			// The whole batch fits the keep budget, so the kept tail holds all of it.
+			session.settingsManager.applyOverrides({ compaction: { keepRecentTokens: Math.ceil(batchTokens) + 100 } });
+			for (const text of batch) await session[mode](text);
+			release();
+			await run;
+			await session.waitForIdle();
+
+			expect(fixture.errors).toEqual([]);
+			// The held answer, the summary, then the batch's only turn request: no refusal.
+			expect(turnsAndSummaries(fixture)).toEqual([
+				"turn:200",
+				...fixture.exchanges.slice(1, -1).map(() => "summary:200"),
+				"turn:200",
+			]);
+			expect(fixture.exchanges.length).toBeGreaterThan(2);
+			expect(fixture.exchanges.at(-1)?.tokens).toBeLessThanOrEqual(threshold);
+			expectCompactedBeforeInput(manager, batch);
+			expect(session.getLastAssistantText()).toBe(answerText);
+		},
+	);
+
+	it("sends a prompt that fits under the threshold without compacting", async () => {
+		// The provider counts chars/4 here, so a context under the threshold by estimate fits its window.
+		const fixture = await localAnthropic(4);
+		const { session, manager } = await warmSession(fixture);
+		const history = estimate(manager);
+		const input = `new request ${"y".repeat(overThreshold(history) - 2400)}`;
+		expect(history + input.length / 4).toBeLessThan(threshold);
+		expect(history + input.length / 4).toBeGreaterThan(threshold - 400);
+
+		await session.prompt(input);
+
+		expect(fixture.errors).toEqual([]);
+		expect(turnsAndSummaries(fixture)).toEqual(["turn:200"]);
+		expect(manager.getEntries().some((entry) => entry.type === "compaction")).toBe(false);
+		expect(session.getLastAssistantText()).toBe(answerText);
 	});
 });

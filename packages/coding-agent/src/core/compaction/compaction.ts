@@ -310,7 +310,8 @@ export function estimateProjectedContextTokens(
 	return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
 }
 
-function estimateProjectedMessagesTokens(messages: AgentMessage[]): number {
+/** chars/4 estimate of projected messages: the current system message once, then every other message. */
+export function estimateProjectedMessagesTokens(messages: AgentMessage[]): number {
 	const currentSystem = getCurrentSystemMessage(messages);
 	let tokens = currentSystem ? estimateTokens(currentSystem) : 0;
 	for (const message of messages) {
