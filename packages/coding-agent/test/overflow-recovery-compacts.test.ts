@@ -14,7 +14,7 @@ import { createTestResourceLoader } from "./utilities.ts";
 const contextWindow = 10_000;
 const reserveTokens = 1000;
 // The local estimate is chars/4. The provider counts this dense content at 2.4 chars per token.
-const providerCharsPerToken = 2.4;
+const defaultCharsPerToken = 2.4;
 const summaryText = "CHECKPOINT_OF_DENSE_HISTORY";
 const answerText = "ANSWERED_AFTER_COMPACTION";
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -37,8 +37,14 @@ function wireChars(content: string | WireBlock[] | undefined): number {
 	);
 }
 
-function sse(answer: string): string {
-	const usage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+/** A streamed answer that reports the provider's own count of the request as its input usage. */
+function sse(answer: string, inputTokens: number): string {
+	const usage = {
+		input_tokens: inputTokens,
+		output_tokens: 5,
+		cache_read_input_tokens: 0,
+		cache_creation_input_tokens: 0,
+	};
 	const events = [
 		{ type: "message_start", message: { id: "msg_local", usage: { ...usage, output_tokens: 0 } } },
 		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
@@ -54,7 +60,7 @@ function sse(answer: string): string {
  * Real TCP/HTTP/SSE through the Anthropic SDK and the Messages adapter. Like the live provider, it
  * counts every request itself and refuses one over the window with its own count.
  */
-async function localAnthropic() {
+async function localAnthropic(providerCharsPerToken = defaultCharsPerToken) {
 	const fixture = { baseUrl: "", exchanges: [] as Exchange[], errors: [] as string[] };
 	const server = createServer((request, response) => {
 		void (async () => {
@@ -86,7 +92,7 @@ async function localAnthropic() {
 			}
 			fixture.exchanges.push({ kind, status: 200, tokens });
 			response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-			response.end(sse(kind === "summary" ? summaryText : answerText));
+			response.end(sse(kind === "summary" ? summaryText : answerText, tokens));
 		})().catch((error: unknown) => {
 			fixture.errors.push(String(error));
 			response.destroy(error instanceof Error ? error : new Error(String(error)));
@@ -109,8 +115,17 @@ async function localAnthropic() {
 	return fixture;
 }
 
-/** A session whose history of `turns` dense exchanges ends with `lastUsage` provider input tokens. */
-async function denseSession(baseUrl: string, turns: number, keepRecentTokens: number, lastUsage = 0) {
+/**
+ * A session whose history of `turns` dense exchanges, each with a tool result of `resultChars`, ends
+ * with `lastUsage` provider input tokens.
+ */
+async function denseSession(
+	baseUrl: string,
+	turns: number,
+	keepRecentTokens: number,
+	lastUsage = 0,
+	resultChars = 3200,
+) {
 	const model: Model<"anthropic-messages"> = {
 		id: "local-overflow-probe",
 		name: "Local overflow probe",
@@ -168,7 +183,7 @@ async function denseSession(baseUrl: string, turns: number, keepRecentTokens: nu
 			role: "toolResult",
 			toolCallId: call.id,
 			toolName: call.name,
-			content: [{ type: "text", text: "x".repeat(3200) }],
+			content: [{ type: "text", text: "x".repeat(resultChars) }],
 			isError: false,
 			timestamp: at + 2,
 		});
@@ -191,8 +206,9 @@ function estimate(manager: SessionManager): number {
 	return estimateProjectedContextTokens(manager.buildSessionProjection(), manager.getBranch()).tokens;
 }
 
+/** The index of the latest answer. */
 function indexOfAnswer(entries: SessionEntry[]): number {
-	return entries.findIndex(
+	return entries.findLastIndex(
 		(entry) =>
 			entry.type === "message" &&
 			entry.message.role === "assistant" &&
@@ -227,6 +243,56 @@ describe("provider-counted context over the real local Anthropic Messages bounda
 		]);
 		expect(fixture.exchanges.length).toBeGreaterThan(2);
 		expect(fixture.exchanges[0].tokens).toBeGreaterThan(contextWindow);
+		expect(session.getLastAssistantText()).toBe(answerText);
+		expect(indexOfAnswer(entries)).toBeGreaterThan(compactionIndex);
+	});
+
+	// Review of #378: at the 2x calibration cap, a keep budget of half the calibrated total is the whole
+	// unscaled history in the planner's units, so the re-plan stayed empty and the retry was refused again.
+	it("summarizes before the overflow retry when calibrated usage hits the density cap", async () => {
+		// 1.5 chars per token: the provider counts 2.67x the chars/4 estimate, beyond the 2x cap.
+		const fixture = await localAnthropic(1.5);
+		const { session, manager, userIds } = await denseSession(fixture.baseUrl, 8, 8000, 0, 1200);
+		// The provider measures the history and reports its count as usage.
+		await session.prompt("warm up");
+		expect(fixture.exchanges).toEqual([{ kind: "turn", status: 200, tokens: expect.any(Number) }]);
+		const measured = fixture.exchanges[0].tokens;
+		expect(measured).toBeLessThan(contextWindow - reserveTokens);
+		// A repair edit after the measured response: the estimate is now calibrated, at the 2x cap.
+		manager.appendContextEdit(userIds[0], { content: [{ type: "text", text: "task 0 (edited)" }] });
+		session.agent.state.messages = manager.buildSessionContext().messages;
+		const charsOver4 = manager
+			.buildSessionProjection()
+			.messages.reduce((sum, message) => sum + estimateTokens(message), 0);
+		expect(estimate(manager)).toBe(2 * charsOver4);
+		expect(estimate(manager)).toBeLessThan(contextWindow - reserveTokens);
+		fixture.exchanges.length = 0;
+
+		// The new input takes the provider's count over the window. Omitting the largest tool result
+		// does not bring it back under, so only a summary can.
+		await session.prompt(`new request ${"y".repeat(7600)}`);
+
+		expect(fixture.errors).toEqual([]);
+		// One refusal, a real summary, then the accepted retry: no second refusal.
+		expect(fixture.exchanges.map(({ kind, status }) => `${kind}:${status}`)).toEqual([
+			"turn:400",
+			...fixture.exchanges.slice(1, -1).map(() => "summary:200"),
+			"turn:200",
+		]);
+		expect(fixture.exchanges.length).toBeGreaterThan(2);
+		const entries = manager.getEntries();
+		const compactionIndex = entries.findIndex((entry) => entry.type === "compaction");
+		expect(compactionIndex).toBeGreaterThanOrEqual(0);
+		const compaction = entries[compactionIndex];
+		if (compaction.type !== "compaction") throw new Error("expected a compaction entry");
+		expect(compaction.summary).toContain(summaryText);
+		// The new input alone exceeds the keep budget, so the kept tail starts at it (or the context-only
+		// entries just before it): every earlier message is summarized.
+		const firstKeptIndex = entries.findIndex((entry) => entry.id === compaction.firstKeptEntryId);
+		const newInputIndex = entries.findLastIndex((entry) => entry.type === "message" && entry.message.role === "user");
+		expect(firstKeptIndex).toBeGreaterThan(0);
+		expect(firstKeptIndex).toBeLessThanOrEqual(newInputIndex);
+		expect(entries.slice(firstKeptIndex, newInputIndex).every((entry) => entry.type !== "message")).toBe(true);
 		expect(session.getLastAssistantText()).toBe(answerText);
 		expect(indexOfAnswer(entries)).toBeGreaterThan(compactionIndex);
 	});

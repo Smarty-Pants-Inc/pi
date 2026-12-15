@@ -1966,14 +1966,21 @@ export class AgentSession {
 			// The provider refused this context, but the keep budget covers all of it by the local
 			// estimate, which undercounts dense content. Retrying it unsummarized spends the one
 			// recovery on the same refusal, unless the repair left the context clearly small.
-			const contextTokens = estimateProjectedContextTokens(
-				this.sessionManager.buildSessionProjection(),
-				pathEntries,
-			).tokens;
-			if (contextTokens > (model.contextWindow - settings.reserveTokens) / 2) {
+			const projection = this.sessionManager.buildSessionProjection();
+			if (
+				estimateProjectedContextTokens(projection, pathEntries).tokens >
+				(model.contextWindow - settings.reserveTokens) / 2
+			) {
+				// The planner counts the plain chars/4 estimate per entry, while the total above can be
+				// calibrated up to 2x by provider usage: half of that total keeps everything again. A
+				// quarter of the planner's own total summarizes most of the history whatever the calibration.
+				const plannedTokens = projection.messages.reduce(
+					(sum, message) => (message.role === "system" ? sum : sum + estimateTokens(message)),
+					0,
+				);
 				preparation = prepareCompaction(pathEntries, {
 					...settings,
-					keepRecentTokens: Math.min(settings.keepRecentTokens, Math.floor(contextTokens / 2)),
+					keepRecentTokens: Math.min(settings.keepRecentTokens, Math.floor(plannedTokens / 4)),
 				});
 			}
 		}
