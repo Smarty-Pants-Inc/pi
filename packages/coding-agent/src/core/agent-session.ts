@@ -169,6 +169,7 @@ import {
 	appendOwnedTerminalCustomMessage,
 	appendOwnedTerminalMessage,
 	type BranchSummaryEntry,
+	buildSessionProjection,
 	type CompactionEntry,
 	type ContextEditEntry,
 	freezeDetached,
@@ -1451,30 +1452,55 @@ export class AgentSession {
 		const model = this.model;
 		if (preflightAttempted || !model || isVirtualModel(model)) return;
 		const projection = this.sessionManager.buildSessionProjection();
-		const lastResponse = projection.messages.findLastIndex(
-			(message) => message.role === "assistant" || message.role === "toolResult",
+		const lastResponse = projection.entries.findLastIndex((entry) =>
+			entry.messages.some((message) => message.role === "assistant" || message.role === "toolResult"),
 		);
 		// A system prompt update is not input, and compaction cannot shrink it.
-		const fresh = projection.messages.slice(lastResponse + 1).filter((message) => message.role !== "system");
+		const firstFresh = projection.entries
+			.slice(lastResponse + 1)
+			.find((entry) => entry.messages.some((message) => message.role !== "system"));
 		// Over the window by the plain estimate, admission in convertToLlm owns the request: it repairs
 		// oversized content before it compacts.
-		if (fresh.length === 0 || estimateProjectedMessagesTokens(projection.messages) > model.contextWindow) return;
+		if (!firstFresh || estimateProjectedMessagesTokens(projection.messages) > model.contextWindow) return;
 		const settings = this.settingsManager.getCompactionSettings(model);
-		const tokens = estimateProjectedContextTokens(projection, this.sessionManager.getBranch(), {
-			calibrate: true,
-		}).tokens;
-		const freshTokens = fresh.reduce((sum, message) => sum + estimateTokens(message), 0);
-		// Over the threshold without the fresh input, prepareNextTurn owned it: it compacted, or its
-		// summary failed, and a failed threshold summary is not retried before every request.
+		const branch = this.sessionManager.getBranch();
 		if (
-			!shouldCompact(tokens, model.contextWindow, settings) ||
-			shouldCompact(tokens - freshTokens, model.contextWindow, settings)
+			!shouldCompact(
+				estimateProjectedContextTokens(projection, branch, { calibrate: true }).tokens,
+				model.contextWindow,
+				settings,
+			)
+		)
+			return;
+		// Over the threshold without the fresh input, prepareNextTurn owned it: it compacted, or its
+		// summary failed, and a failed threshold summary is not retried before every request. The history
+		// is estimated on its own, with the same calibration: subtracting the plain input from a calibrated
+		// total would count the input's calibrated excess as history.
+		const history = branch.slice(
+			0,
+			branch.findIndex((entry) => entry.id === firstFresh.sourceEntry.id),
+		);
+		if (
+			shouldCompact(
+				estimateProjectedContextTokens(buildSessionProjection(history), history, { calibrate: true }).tokens,
+				model.contextWindow,
+				settings,
+			)
 		)
 			return;
 		this.#ordinaryOwner?.assertNativeTokenReservation();
 		// The input is already in the projection, so no extra threshold input: a failed or declined
 		// summary still sends the request when the projection fits the window, as in the preflight.
-		const outcome = await this._runAutoCompaction("threshold", false, undefined, false, []);
+		// The fresh input stays raw: only the history before it is summarized. If the input alone does not
+		// fit, admission in convertToLlm and overflow recovery own the request, as before.
+		const outcome = await this._runAutoCompaction(
+			"threshold",
+			false,
+			undefined,
+			false,
+			[],
+			firstFresh.sourceEntry.id,
+		);
 		if (outcome === "aborted" || outcome === "failed") {
 			this._stopAfterCompactionFailure = true;
 			this._compactionStopOutcome = outcome === "aborted" ? "aborted" : "error";
@@ -1957,6 +1983,7 @@ export class AgentSession {
 		signal: AbortSignal,
 		overflowContextWindow?: number,
 		overflowRecovery = false,
+		keepFromEntryId?: string,
 	): Promise<{
 		pathEntries: SessionEntry[];
 		preparation: CompactionPreparation | undefined;
@@ -2011,7 +2038,7 @@ export class AgentSession {
 				return { pathEntries, preparation: undefined, contextRepaired: true };
 			}
 		}
-		let preparation = prepareCompaction(pathEntries, settings);
+		let preparation = prepareCompaction(pathEntries, settings, keepFromEntryId);
 		const model = this.model;
 		if (!preparation && overflowRecovery && model) {
 			// The provider refused this context, but the keep budget covers all of it by the local
@@ -2036,10 +2063,14 @@ export class AgentSession {
 						(sum, entry) => sum + entry.messages.reduce((tokens, message) => tokens + estimateTokens(message), 0),
 						0,
 					);
-				preparation = prepareCompaction(pathEntries, {
-					...settings,
-					keepRecentTokens: Math.min(settings.keepRecentTokens, Math.floor(plannedTokens / 4)),
-				});
+				preparation = prepareCompaction(
+					pathEntries,
+					{
+						...settings,
+						keepRecentTokens: Math.min(settings.keepRecentTokens, Math.floor(plannedTokens / 4)),
+					},
+					keepFromEntryId,
+				);
 			}
 		}
 		return { pathEntries, preparation, contextRepaired: committedContextEdits };
@@ -6949,6 +6980,7 @@ export class AgentSession {
 		overflowContextWindow?: number,
 		contextOverflow = false,
 		thresholdInput?: AgentMessage[],
+		keepFromEntryId?: string,
 	): Promise<CompactionOutcome> {
 		const model = this.model;
 		const settings = this.settingsManager.getCompactionSettings(model);
@@ -6975,6 +7007,7 @@ export class AgentSession {
 				budget.signal,
 				overflowContextWindow,
 				contextOverflow && willRetry,
+				keepFromEntryId,
 			);
 			if (!preparation) {
 				budget.signal.throwIfAborted();
