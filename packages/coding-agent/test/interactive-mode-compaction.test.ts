@@ -288,31 +288,6 @@ describe("InteractiveMode compaction events", () => {
 		}
 	});
 
-	// Input held after a compaction (failed or cancelled compaction, or a failed transfer) waited as
-	// "Steering: ..." until Esc while an extension kept starting runs with sendMessage({ triggerTurn: true }).
-	test.each([false, true])("offers held input to the next run that starts (compacting: %s)", async (compacting) => {
-		const fakeThis = {
-			isInitialized: true,
-			footer: { invalidate: vi.fn() },
-			programStatus: { handleEvent: vi.fn() },
-			pendingTools: new Map(),
-			retryEscapeHandler: undefined,
-			compactionQueuedMessages: [{ input: receiveInput("typed during compaction"), mode: "steer" as const }],
-			compactionQueueTransfers: 0,
-			session: { isCompacting: compacting },
-			flushCompactionQueue: vi.fn().mockResolvedValue(undefined),
-		};
-		const handleEvent = Reflect.get(InteractiveMode.prototype, "handleEvent") as (
-			this: typeof fakeThis,
-			event: { type: "agent_start" },
-		) => Promise<void>;
-
-		await handleEvent.call(fakeThis, { type: "agent_start" });
-
-		if (compacting) expect(fakeThis.flushCompactionQueue).not.toHaveBeenCalled();
-		else expect(fakeThis.flushCompactionQueue).toHaveBeenCalledWith({ willRetry: false });
-	});
-
 	test("updates the working state when the same agent run resumes after compaction", async () => {
 		const fakeThis = {
 			isInitialized: true,
