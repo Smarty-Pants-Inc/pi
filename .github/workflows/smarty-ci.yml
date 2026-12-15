@@ -3,6 +3,9 @@ name: smarty-ci
 
 on:
   pull_request:
+    # No CI before review: an ordinary PR runs CI only when marked ready (review-before-ci.yml
+    # drafts every new head). Merge-queue heads were reviewed before queueing and run on every event.
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - main
       # Temporary landed home of the fleet's a2 runtime line (smarty-dev#7403); retired with v1.1.0.
@@ -35,7 +38,7 @@ jobs:
     # Same-repository PRs are write-authorized, including current/future org write Apps
     # (smarty-dev#2177); admit them without contributor or bot-author allowlists.
     # Fork source remains excluded from this runner; retired pr-gate.yml stays deleted.
-    if: (github.event_name != 'workflow_dispatch') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: (github.event_name != 'workflow_dispatch') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || startsWith(github.head_ref, 'tmp-mergify/') || (github.event.action == 'ready_for_review' && !github.event.pull_request.draft))
     # The source identity gate below requires Ubuntu 24.04 on x86-64.
     runs-on: ubuntu-24.04
     timeout-minutes: 150
