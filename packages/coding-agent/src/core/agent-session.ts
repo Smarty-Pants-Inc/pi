@@ -1488,6 +1488,9 @@ export class AgentSession {
 			)
 		)
 			return;
+		// The checkpoint replaces the history before the input with a wrapped summary. When even an empty
+		// summary would not leave a smaller fitting request (little history), no summary can help.
+		if (!this.#checkpointShrinksRequest("", firstFresh.sourceEntry.id)) return;
 		this.#ordinaryOwner?.assertNativeTokenReservation();
 		// The input is already in the projection, so no extra threshold input: a failed or declined
 		// summary still sends the request when the projection fits the window, as in the preflight.
@@ -1507,6 +1510,35 @@ export class AgentSession {
 			this.agent.abort();
 			throw new Error(`Compaction ${outcome} before the assistant turn for new input`);
 		}
+	}
+
+	/**
+	 * Whether a checkpoint with `summary`, keeping the branch from `firstKeptEntryId`, leaves a request
+	 * that fits the window and is smaller than the current one, both estimated as admission does.
+	 */
+	#checkpointShrinksRequest(summary: string, firstKeptEntryId: string): boolean {
+		const contextWindow = this._limitsModel()?.contextWindow ?? 0;
+		const branch = this.sessionManager.getBranch();
+		const current = this.sessionManager.buildSessionProjection().messages;
+		const systemMessage = getCurrentSystemMessage(current);
+		// Never appended: it only projects the request the checkpoint would leave.
+		const checkpoint: CompactionEntry = {
+			type: "compaction",
+			id: "candidate-checkpoint",
+			parentId: branch.at(-1)?.id ?? null,
+			timestamp: new Date().toISOString(),
+			summary,
+			firstKeptEntryId,
+			tokensBefore: 0,
+			...(systemMessage ? { systemMessage } : {}),
+		};
+		const candidate = estimateProjectedMessagesTokens(
+			convertToLlm(buildSessionProjection([...branch, checkpoint]).messages),
+		);
+		return (
+			(contextWindow <= 0 || candidate <= contextWindow) &&
+			candidate < estimateProjectedMessagesTokens(convertToLlm(current))
+		);
 	}
 
 	private _installAgentRequestProjection(): void {
@@ -7097,6 +7129,18 @@ export class AgentSession {
 			budget.signal.throwIfAborted();
 
 			recordFailure = false;
+			// Before fresh input, a checkpoint must help: a summary larger than the history it replaces could
+			// make a fitting request fail. Discard it and send the request as it is.
+			if (keepFromEntryId !== undefined && !this.#checkpointShrinksRequest(summary, firstKeptEntryId)) {
+				await this._emitSessionCompactFailed(
+					{ reason, aborted: false, willRetry: false, fromExtension },
+					budget.signal,
+					false,
+					() =>
+						this._emit({ type: "compaction_end", reason, result: undefined, aborted: false, willRetry: false }),
+				);
+				return false;
+			}
 			const compactionId = this.sessionManager.appendCompaction(
 				summary,
 				firstKeptEntryId,

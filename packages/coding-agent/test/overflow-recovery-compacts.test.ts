@@ -5,7 +5,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { stream as streamAnthropic } from "../../ai/src/api/anthropic-messages.ts";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
-import { estimateProjectedContextTokens, estimateTokens } from "../src/core/compaction/compaction.ts";
+import {
+	estimateProjectedContextTokens,
+	estimateProjectedMessagesTokens,
+	estimateTokens,
+} from "../src/core/compaction/compaction.ts";
 import { convertToLlm } from "../src/core/messages.ts";
 import { type SessionEntry, SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -68,6 +72,8 @@ async function localAnthropic(providerCharsPerToken = defaultCharsPerToken) {
 		errors: [] as string[],
 		/** The turn requests the fixture answered, as sent. */
 		answered: [] as WireBody[],
+		/** The text of every summary answer. */
+		summary: summaryText,
 		/** Runs before the fixture answers a turn request, after it has counted it. */
 		beforeTurn: undefined as (() => Promise<void>) | undefined,
 	};
@@ -105,7 +111,7 @@ async function localAnthropic(providerCharsPerToken = defaultCharsPerToken) {
 				await fixture.beforeTurn?.();
 			}
 			response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-			response.end(sse(kind === "summary" ? summaryText : answerText, tokens));
+			response.end(sse(kind === "summary" ? fixture.summary : answerText, tokens));
 		})().catch((error: unknown) => {
 			fixture.errors.push(String(error));
 			response.destroy(error instanceof Error ? error : new Error(String(error)));
@@ -491,6 +497,13 @@ describe("pre-request threshold check counts the fresh input", () => {
 		expect(indexOfAnswer(entries)).toBeGreaterThan(entries.indexOf(compactions[0]));
 	}
 
+	/** Asserts that `added` (the entries of one prompt) holds an answer and no checkpoint before it. */
+	function expectNoCheckpointBeforeAnswer(added: SessionEntry[]): void {
+		const answer = added.findIndex((entry) => entry.type === "message" && entry.message.role === "assistant");
+		expect(answer).toBeGreaterThan(0);
+		expect(added.slice(0, answer).some((entry) => entry.type === "compaction")).toBe(false);
+	}
+
 	it("compacts before sending a prompt whose new input takes the context over the threshold", async () => {
 		const fixture = await localAnthropic();
 		const { session, manager } = await warmSession(fixture);
@@ -673,6 +686,54 @@ describe("pre-request threshold check counts the fresh input", () => {
 		expect(userTextBlocks(fixture.answered.at(-1))).toContain(input);
 		expect(manager.getEntries().some((entry) => entry.type === "compaction")).toBe(false);
 		expect(session.getLastAssistantText()).toBe(answerText);
+	});
+
+	// Review 3/5 of #382 (7964a789): with very little history, the summary plus its wrapper is larger than
+	// what it replaces. The checkpoint was saved first, then admission refused the larger projection, and
+	// the fitting prompt was never sent.
+	it("sends a fitting prompt unsummarized when a checkpoint would not shrink the request", async () => {
+		const fixture = await localAnthropic(4);
+		const { session, manager } = await denseSession(fixture.baseUrl, 0, 300);
+		await session.prompt("warm up");
+		expect(turnsAndSummaries(fixture)).toEqual(["turn:200"]);
+		fixture.exchanges.length = 0;
+		const input = `new request ${"y".repeat(34_400)}`;
+		const before = manager.getEntries().length;
+
+		await session.prompt(input);
+
+		expect(fixture.errors).toEqual([]);
+		expect(fixture.exchanges.filter((exchange) => exchange.kind === "turn")).toEqual([
+			{ kind: "turn", status: 200, tokens: expect.any(Number) },
+		]);
+		expect(userTextBlocks(fixture.answered.at(-1))).toContain(input);
+		expect(session.getLastAssistantText()).toBe(answerText);
+		expectNoCheckpointBeforeAnswer(manager.getEntries().slice(before));
+	});
+
+	// Review 3/5 of #382 (7964a789), second form: the history is larger than an empty checkpoint, so the
+	// summary is requested, but the summary it returns is larger than the history it would replace.
+	it("discards a summary that would take a fitting prompt over the window", async () => {
+		const fixture = await localAnthropic(4);
+		fixture.summary = "s".repeat(2400);
+		const { session, manager } = await denseSession(fixture.baseUrl, 1, 300, 0, 800);
+		await session.prompt("warm up");
+		fixture.exchanges.length = 0;
+		// The plain estimate admission uses, with the system prompt.
+		const history = estimateProjectedMessagesTokens(convertToLlm(manager.buildSessionProjection().messages));
+		// Over the threshold and 50 tokens under the window; the 600-token summary replaces about 200.
+		const input = `new request ${"y".repeat((contextWindow - 50 - history) * 4 - 12)}`;
+		const before = manager.getEntries().length;
+
+		await session.prompt(input);
+
+		expect(fixture.errors).toEqual([]);
+		// The summary was requested, then the request was sent unsummarized. After the answer, the ordinary
+		// post-run threshold check may summarize the answered history.
+		expect(turnsAndSummaries(fixture).slice(0, 2)).toEqual(["summary:200", "turn:200"]);
+		expect(userTextBlocks(fixture.answered.at(-1))).toContain(input);
+		expect(session.getLastAssistantText()).toBe(answerText);
+		expectNoCheckpointBeforeAnswer(manager.getEntries().slice(before));
 	});
 
 	// Review 3/5 of #382: after a context edit the threshold total is calibrated by the provider's density,
