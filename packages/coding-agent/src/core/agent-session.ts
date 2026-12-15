@@ -1417,7 +1417,8 @@ export class AgentSession {
 		}
 
 		const overflow =
-			estimateProjectedContextTokens(projection, this.sessionManager.getBranch(), { calibrate: true }).tokens > model.contextWindow;
+			estimateProjectedContextTokens(projection, this.sessionManager.getBranch(), { calibrate: true }).tokens >
+			model.contextWindow;
 		const outcome = await this._runAutoCompaction("threshold", false);
 		if (outcome === "aborted" || (outcome === "failed" && overflow)) {
 			// A failed threshold summary does not stop a fitting request. Keep the hard
