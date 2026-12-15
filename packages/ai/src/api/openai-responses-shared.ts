@@ -592,6 +592,7 @@ export async function processResponsesStream<TApi extends Api>(
 	options?: OpenAIResponsesStreamOptions,
 ): Promise<void> {
 	let sawTerminalResponseEvent = false;
+	let refused = false;
 	const outputSlots = new Map<number, ResponsesOutputSlot>();
 	// Tool calls whose output_item.done has not arrived yet.
 	const unfinishedToolCalls = new Set<ToolCall>();
@@ -725,6 +726,13 @@ export async function processResponsesStream<TApi extends Api>(
 		if (output.content.some((b) => b.type === "toolCall") && output.stopReason === "stop") {
 			output.stopReason = "toolUse";
 		}
+		// Refusal parts are decoded as text; like Anthropic's stop_reason "refusal", the response is a failure.
+		if (refused && output.stopReason !== "error") {
+			output.stopReason = "error";
+			output.rawStopReason = "refusal";
+			// Owned text: the provider's refusal explanation is not published.
+			output.errorMessage = "The model refused to complete the request";
+		}
 	};
 
 	for await (const event of openaiStream) {
@@ -787,6 +795,7 @@ export async function processResponsesStream<TApi extends Api>(
 				partial: output,
 			});
 		} else if (event.type === "response.refusal.delta") {
+			refused = true;
 			const slot = getSlot(event.output_index, "text");
 			if (!slot) continue;
 			slot.block.text += event.delta;
@@ -834,6 +843,7 @@ export async function processResponsesStream<TApi extends Api>(
 				});
 				outputSlots.delete(event.output_index);
 			} else if (item.type === "message" && slot?.type === "text") {
+				if (item.content?.some((c) => c.type === "refusal")) refused = true;
 				slot.block.text = item.content?.map((c) => (c.type === "output_text" ? c.text : c.refusal)).join("") || "";
 				slot.block.textSignature = encodeTextSignatureV1(item.id, item.phase ?? undefined);
 				stream.push({
