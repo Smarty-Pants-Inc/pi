@@ -1960,11 +1960,24 @@ export class AgentSession {
 				return { pathEntries, preparation: undefined, contextRepaired: true };
 			}
 		}
-		return {
-			pathEntries,
-			preparation: prepareCompaction(pathEntries, settings),
-			contextRepaired: committedContextEdits,
-		};
+		let preparation = prepareCompaction(pathEntries, settings);
+		const model = this.model;
+		if (!preparation && overflowRecovery && model) {
+			// The provider refused this context, but the keep budget covers all of it by the local
+			// estimate, which undercounts dense content. Retrying it unsummarized spends the one
+			// recovery on the same refusal, unless the repair left the context clearly small.
+			const contextTokens = estimateProjectedContextTokens(
+				this.sessionManager.buildSessionProjection(),
+				pathEntries,
+			).tokens;
+			if (contextTokens > (model.contextWindow - settings.reserveTokens) / 2) {
+				preparation = prepareCompaction(pathEntries, {
+					...settings,
+					keepRecentTokens: Math.min(settings.keepRecentTokens, Math.floor(contextTokens / 2)),
+				});
+			}
+		}
+		return { pathEntries, preparation, contextRepaired: committedContextEdits };
 	}
 
 	private _reportInvalidBoundaryContinuation(event: "turn_end" | "agent_before_settle"): void {
