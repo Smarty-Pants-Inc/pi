@@ -1,9 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { type AnthropicOptions, stream } from "../src/api/anthropic-messages.ts";
 import { getModel, normalizeContext } from "../src/compat.ts";
-import { hasApi } from "../src/models.ts";
-import { getBuiltinModels, getBuiltinProviders } from "../src/providers/all.ts";
-import type { Api, AssistantMessage, Context, Model } from "../src/types.ts";
+import type { AssistantMessage, Context, Model } from "../src/types.ts";
 
 interface WireMessage {
 	role: string;
@@ -274,72 +272,13 @@ describe("Anthropic mid-conversation effort", () => {
 		}
 	});
 
-	it("gates Fable 5.2 like Fable 5.1 and sets no server-side fallback", () => {
+	it("gates Fable 5.2 like Fable 5.1 and keeps only fallbacks that accept per-message effort", () => {
 		const direct = getModel("anthropic", "claude-fable-5-2");
 		expect(direct.compat?.supportsMidConvoEffort).toBe(true);
 		expect(direct.compat?.supportsMidConvoSystemMessages).toBe(true);
 		expect(direct.thinkingLevelMap).toMatchObject({ xhigh: "xhigh", max: "max" });
-		expect(direct.compat?.allowedFallbackModels).toBeUndefined();
+		// Opus 4.8 cannot take per-message effort, so it is dropped from Fable 5.2's fallbacks.
+		expect(direct.compat?.allowedFallbackModels?.map((fallback) => fallback.model)).toEqual(["claude-opus-5"]);
 		expect(getModel("openrouter", "anthropic/claude-fable-5.2").compat?.supportsMidConvoEffort).toBe(true);
 	});
 });
-
-describe("Built-in server-side model fallback", () => {
-	// A provider refusal must reach the user, not be answered by another model, so no
-	// built-in catalog entry may turn on a server-side fallback by itself. A user can
-	// still opt in with `compat.allowedFallbackModels` in models.json.
-	it("is set on no model of any provider", () => {
-		const withFallbacks = getBuiltinProviders().flatMap((provider) => {
-			const models: Model<Api>[] = getBuiltinModels(provider);
-			return models.flatMap((model) =>
-				hasApi(model, "anthropic-messages") && model.compat?.allowedFallbackModels !== undefined
-					? [`${provider}/${model.id}`]
-					: [],
-			);
-		});
-		expect(withFallbacks).toEqual([]);
-	});
-
-	it("ends a refused turn of a built-in model with the refusal error and requests no fallback", async () => {
-		let body: { fallbacks?: unknown } | undefined;
-		let betaHeader: string | null | undefined;
-		const result = await stream(
-			getModel("anthropic", "claude-fable-5-2"),
-			normalizeContext({ messages: [user("one", 1)] }),
-			{
-				apiKey: "test-key",
-				cacheRetention: "none",
-				maxRetries: 0,
-				fetch: async (input, init) => {
-					const request = input instanceof Request ? input : new Request(input, init);
-					betaHeader = request.headers.get("anthropic-beta");
-					body = (await request.json()) as { fallbacks?: unknown };
-					return refusedResponse();
-				},
-			},
-		).result();
-
-		expect(body).toBeDefined();
-		expect(body?.fallbacks).toBeUndefined();
-		expect(String(betaHeader)).not.toContain("server-side-fallback");
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("The model refused to complete the request");
-		expect(result.content).toEqual([]);
-		expect(result.responseModel).toBeUndefined();
-	});
-});
-
-function refusedResponse(): Response {
-	const events = [
-		{
-			type: "message_start",
-			message: { id: "msg_refused", model: "claude-fable-5-2", usage: { input_tokens: 1, output_tokens: 0 } },
-		},
-		{ type: "message_delta", delta: { stop_reason: "refusal" }, usage: { output_tokens: 0 } },
-		{ type: "message_stop" },
-	];
-	return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
-		status: 200,
-		headers: { "content-type": "text/event-stream" },
-	});
-}

@@ -9,6 +9,7 @@
 
 ### Changed
 
+- Pi no longer turns on the Anthropic server-side refusal fallback that the built-in model catalog lists for some Claude models: a refusal now ends the turn with the refusal error instead of being answered by another model. Setting `compat.allowedFallbackModels` for a model in `models.json` still turns it on.
 - `@` file completion in the editor inserts selected files and folders as plain paths, without the `@` ([#12758](https://github.com/earendil-works/pi/issues/12758))
 
 ### Fixed

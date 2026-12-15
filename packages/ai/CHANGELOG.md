@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Removed
-
-- Removed the built-in Anthropic server-side refusal fallback from the generated catalog; a refusal now ends the turn with the refusal error instead of being answered by another model. The `compat.allowedFallbackModels` setting still works for a user who sets it.
-
 ## [1.10.0] - 2026-12-11
 
 ### Added
