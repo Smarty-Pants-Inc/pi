@@ -1401,7 +1401,7 @@ export class AgentSession {
 	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
 		if (model.contextWindow <= 0) return false;
 		return shouldCompact(
-			estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens,
+			estimateProjectedContextTokens(projection, this.sessionManager.getBranch(), { calibrate: true }).tokens,
 			model.contextWindow,
 			this.settingsManager.getCompactionSettings(this.model),
 		);
@@ -1417,7 +1417,7 @@ export class AgentSession {
 		}
 
 		const overflow =
-			estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens > model.contextWindow;
+			estimateProjectedContextTokens(projection, this.sessionManager.getBranch(), { calibrate: true }).tokens > model.contextWindow;
 		const outcome = await this._runAutoCompaction("threshold", false);
 		if (outcome === "aborted" || (outcome === "failed" && overflow)) {
 			// A failed threshold summary does not stop a fitting request. Keep the hard
@@ -1946,7 +1946,7 @@ export class AgentSession {
 		const pathEntries = this.sessionManager.getBranch();
 		if (committedContextEdits) {
 			const projection = this.sessionManager.buildSessionProjection();
-			const contextTokens = estimateProjectedContextTokens(projection, pathEntries).tokens;
+			const contextTokens = estimateProjectedContextTokens(projection, pathEntries, { calibrate: true }).tokens;
 			const model = this.model;
 			if (reason === "threshold" && model && !shouldCompact(contextTokens, model.contextWindow, settings)) {
 				return { pathEntries, preparation: undefined, contextRepaired: true };
@@ -5840,6 +5840,7 @@ export class AgentSession {
 		const tokens = estimateProjectedContextTokens(
 			this.sessionManager.buildSessionProjection(),
 			this.sessionManager.getBranch(),
+			{ calibrate: true },
 		).tokens;
 		if (tokens <= 0.8 * model.contextWindow) {
 			commit();
@@ -6819,7 +6820,7 @@ export class AgentSession {
 		const hasContextEdits = projection.entries.some((entry) => entry.sourceEntry.type === "context_edit");
 		const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
 		if (hasContextEdits) {
-			contextTokens = estimateProjectedContextTokens(projection, branch).tokens;
+			contextTokens = estimateProjectedContextTokens(projection, branch, { calibrate: true }).tokens;
 		} else if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
 			const messages = this.agent.state.messages;
 			const estimate = estimateContextTokens(messages);

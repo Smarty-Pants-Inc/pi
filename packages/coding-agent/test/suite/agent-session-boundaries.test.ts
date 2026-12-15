@@ -574,9 +574,7 @@ describe("AgentSession actionable boundaries", () => {
 		await harness.session.prompt("large input that is later omitted");
 
 		expect(harness.eventsOfType("compaction_start")).toEqual([]);
-		// The stale 5,101-token usage only calibrates the edited context's estimate (at most 2x), so the
-		// omitted input no longer counts and the context stays below the 5,000-token window.
-		expect(harness.session.getContextUsage()?.tokens).toBeLessThan(5_000);
+		expect(harness.session.getContextUsage()?.tokens).toBeLessThan(2_000);
 	});
 
 	it("does not trigger threshold compaction from post-edit usage captured before a later compaction", async () => {

@@ -254,12 +254,14 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 const MAX_PROVIDER_DENSITY = 2;
 
 /**
- * Estimate projected context. Usage captured before a later compaction is not trusted; usage captured
- * before later context edits calibrates the chars/4 estimate of the edited context.
+ * Estimate projected context without trusting usage captured before a later edit or compaction.
+ * With `calibrate`, for compaction decisions only: usage captured before later context edits (and no
+ * later compaction) scales the chars/4 estimate of the edited context. Reported usage stays uncalibrated.
  */
 export function estimateProjectedContextTokens(
 	projection: SessionProjection,
 	branchEntries: SessionEntry[],
+	options: { calibrate?: boolean } = {},
 ): ContextUsageEstimate {
 	const estimate = estimateContextTokens(projection.messages);
 	if (estimate.lastUsageIndex !== null) {
@@ -285,7 +287,7 @@ export function estimateProjectedContextTokens(
 			}
 		}
 		if (usageEntryIndex > latestInvalidatingEntryIndex) return estimate;
-		if (usageEntryIndex >= 0 && !compactedAfterUsage) {
+		if (options.calibrate && usageEntryIndex >= 0 && !compactedAfterUsage) {
 			// Only context edits follow the provider's measurement. chars/4 undercounts dense content, so a
 			// pure estimate can stay below the threshold while the provider counts the window full. Scale
 			// the estimate by the provider's count over the estimate of the context it counted. The ratio
