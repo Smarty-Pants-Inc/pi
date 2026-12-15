@@ -310,7 +310,8 @@ export function estimateProjectedContextTokens(
 	return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
 }
 
-function estimateProjectedMessagesTokens(messages: AgentMessage[]): number {
+/** chars/4 estimate of projected messages: the current system message once, then every other message. */
+export function estimateProjectedMessagesTokens(messages: AgentMessage[]): number {
 	const currentSystem = getCurrentSystemMessage(messages);
 	let tokens = currentSystem ? estimateTokens(currentSystem) : 0;
 	for (const message of messages) {
@@ -988,6 +989,7 @@ function findProjectedCutPoint(
 	startIndex: number,
 	endIndex: number,
 	keepRecentTokens: number,
+	latestCutIndex?: number,
 ): CutPointResult {
 	const cutPoints: number[] = [];
 	for (let i = startIndex; i < endIndex; i++) {
@@ -1010,6 +1012,11 @@ function findProjectedCutPoint(
 			cutIndex = cutPoints.find((candidate) => candidate >= i) ?? cutPoints[cutPoints.length - 1];
 			break;
 		}
+	}
+	// Input the model has not answered yet stays raw, whatever its size: a summary of it is not what
+	// the answering model should see. Only the history before it can be summarized.
+	if (latestCutIndex !== undefined && cutIndex > latestCutIndex) {
+		cutIndex = cutPoints.findLast((candidate) => candidate <= latestCutIndex) ?? startIndex;
 	}
 
 	// A recovery attempt and its omission edits are context-invisible after the last
@@ -1068,9 +1075,14 @@ export function getCompactionTip(pathEntries: SessionEntry[]): SessionEntry | un
 	return pathEntries.findLast((entry) => !isCompactionTelemetry(entry));
 }
 
+/**
+ * Plan a compaction of `pathEntries`. With `keepFromEntryId`, the entry of the first input not yet
+ * answered, the cut never falls after that entry: the input and everything after it stay raw.
+ */
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
+	keepFromEntryId?: string,
 ): CompactionPreparation | undefined {
 	if (getCompactionTip(pathEntries)?.type === "compaction") return undefined;
 
@@ -1093,7 +1105,15 @@ export function prepareCompaction(
 	}
 	const boundaryEnd = projectedEntries.length;
 	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
-	const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
+	const cutPoint = findProjectedCutPoint(
+		projectedEntries,
+		boundaryStart,
+		boundaryEnd,
+		settings.keepRecentTokens,
+		keepFromEntryId === undefined
+			? undefined
+			: projectedEntries.findIndex((entry) => entry.sourceEntry.id === keepFromEntryId),
+	);
 
 	const firstKeptEntry = projectedEntries[cutPoint.firstKeptEntryIndex]?.sourceEntry;
 	if (!firstKeptEntry?.id) return undefined;
