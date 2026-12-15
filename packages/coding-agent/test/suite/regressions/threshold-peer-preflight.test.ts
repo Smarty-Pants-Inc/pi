@@ -39,9 +39,11 @@ describe("threshold compaction before a new input", () => {
 				},
 			],
 		});
-		harness.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+		// The second answer takes the context over the threshold, so the first veto is at the end of that turn.
+		// (Input that takes it over is compacted before its request instead.)
+		harness.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage(`second ${"x".repeat(8000)}`)]);
 		await harness.session.prompt("first question");
-		await harness.session.prompt(`second question ${"x".repeat(8000)}`);
+		await harness.session.prompt("second question");
 		expect(attempts).toEqual([false]);
 		expect(harness.faux.state.callCount).toBe(2);
 		if (action === "fail") {
