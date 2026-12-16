@@ -250,10 +250,18 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 	};
 }
 
-/** Estimate projected context without trusting usage captured before a later edit or compaction. */
+// Provider tokens per estimated (chars/4) token for the densest content Pi calibrates to: 2 chars per token.
+const MAX_PROVIDER_DENSITY = 2;
+
+/**
+ * Estimate projected context without trusting usage captured before a later edit or compaction.
+ * With `calibrate`, for compaction decisions only: usage captured before later context edits (and no
+ * later compaction) scales the chars/4 estimate of the edited context. Reported usage stays uncalibrated.
+ */
 export function estimateProjectedContextTokens(
 	projection: SessionProjection,
 	branchEntries: SessionEntry[],
+	options: { calibrate?: boolean } = {},
 ): ContextUsageEstimate {
 	const estimate = estimateContextTokens(projection.messages);
 	if (estimate.lastUsageIndex !== null) {
@@ -270,22 +278,46 @@ export function estimateProjectedContextTokens(
 
 		const usageEntryIndex = usageEntryId ? branchEntries.findIndex((entry) => entry.id === usageEntryId) : -1;
 		let latestInvalidatingEntryIndex = -1;
+		let compactedAfterUsage = false;
 		for (let i = branchEntries.length - 1; i >= 0; i--) {
 			const entry = branchEntries[i];
-			if (entry.type === "context_edit" || entry.type === "compaction") {
+			if (entry.type === "compaction" && i > usageEntryIndex) compactedAfterUsage = true;
+			if ((entry.type === "context_edit" || entry.type === "compaction") && latestInvalidatingEntryIndex < 0) {
 				latestInvalidatingEntryIndex = i;
-				break;
 			}
 		}
 		if (usageEntryIndex > latestInvalidatingEntryIndex) return estimate;
+		if (options.calibrate && usageEntryIndex >= 0 && !compactedAfterUsage) {
+			// Only context edits follow the provider's measurement. chars/4 undercounts dense content, so a
+			// pure estimate can stay below the threshold while the provider counts the window full. Scale
+			// the estimate by the provider's count over the estimate of the context it counted. The ratio
+			// also carries the system prompt and tools, which no message estimate holds, so cap it at
+			// the densest plausible content.
+			const tokens = estimateProjectedMessagesTokens(projection.messages);
+			const measured = estimateProjectedMessagesTokens(
+				buildSessionProjection(branchEntries.slice(0, usageEntryIndex + 1)).messages,
+			);
+			const ratio = measured > 0 ? Math.min(MAX_PROVIDER_DENSITY, estimate.usageTokens / measured) : 0;
+			const scaled = Math.ceil(tokens * ratio);
+			if (scaled > tokens) {
+				return { tokens: scaled, usageTokens: 0, trailingTokens: scaled, lastUsageIndex: null };
+			}
+			return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
+		}
 	}
 
-	const currentSystem = getCurrentSystemMessage(projection.messages);
+	const tokens = estimateProjectedMessagesTokens(projection.messages);
+	return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
+}
+
+/** chars/4 estimate of projected messages: the current system message once, then every other message. */
+export function estimateProjectedMessagesTokens(messages: AgentMessage[]): number {
+	const currentSystem = getCurrentSystemMessage(messages);
 	let tokens = currentSystem ? estimateTokens(currentSystem) : 0;
-	for (const message of projection.messages) {
+	for (const message of messages) {
 		if (message.role !== "system") tokens += estimateTokens(message);
 	}
-	return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
+	return tokens;
 }
 
 /**
@@ -302,11 +334,7 @@ export function assertContextFitsWindow(
 	model: Pick<Model<string>, "contextWindow"> | undefined,
 ): void {
 	if (!model || model.contextWindow <= 0) return;
-	const system = getCurrentSystemMessage(messages);
-	let tokens = system ? estimateTokens(system) : 0;
-	for (const message of messages) {
-		if (message.role !== "system") tokens += estimateTokens(message);
-	}
+	const tokens = estimateProjectedMessagesTokens(messages);
 	if (tokens > model.contextWindow) {
 		throw new Error(
 			`Context exceeds window: estimated ${tokens} input tokens, window ${model.contextWindow}. Compact or reduce input before retrying.`,
@@ -627,7 +655,8 @@ ${UPDATE_SUMMARIZATION_INSTRUCTIONS}`;
 
 /**
  * Returns an error message when a summarization response cannot safely be persisted.
- * A length stop contains partial text and must not become a session checkpoint.
+ * A length stop contains partial text and must not become a session checkpoint. Neither may an empty
+ * generation: headings and file lists added later would make it look like a summary.
  */
 export function getSummarizationFailure(response: AssistantMessage, label: string): string | undefined {
 	if (response.stopReason === "error") {
@@ -635,6 +664,14 @@ export function getSummarizationFailure(response: AssistantMessage, label: strin
 	}
 	if (response.stopReason === "length") {
 		return `${label} failed: generation hit the token cap and the summary is incomplete`;
+	}
+	// A tool call keeps its own, more specific rejection in the callers.
+	if (
+		response.stopReason === "stop" &&
+		response.content.every((block) => block.type !== "toolCall") &&
+		contentText(response.content).trim() === ""
+	) {
+		return `${label} failed: the model returned an empty summary`;
 	}
 	return undefined;
 }
@@ -952,6 +989,7 @@ function findProjectedCutPoint(
 	startIndex: number,
 	endIndex: number,
 	keepRecentTokens: number,
+	latestCutIndex?: number,
 ): CutPointResult {
 	const cutPoints: number[] = [];
 	for (let i = startIndex; i < endIndex; i++) {
@@ -974,6 +1012,11 @@ function findProjectedCutPoint(
 			cutIndex = cutPoints.find((candidate) => candidate >= i) ?? cutPoints[cutPoints.length - 1];
 			break;
 		}
+	}
+	// Input the model has not answered yet stays raw, whatever its size: a summary of it is not what
+	// the answering model should see. Only the history before it can be summarized.
+	if (latestCutIndex !== undefined && cutIndex > latestCutIndex) {
+		cutIndex = cutPoints.findLast((candidate) => candidate <= latestCutIndex) ?? startIndex;
 	}
 
 	// A recovery attempt and its omission edits are context-invisible after the last
@@ -1032,9 +1075,14 @@ export function getCompactionTip(pathEntries: SessionEntry[]): SessionEntry | un
 	return pathEntries.findLast((entry) => !isCompactionTelemetry(entry));
 }
 
+/**
+ * Plan a compaction of `pathEntries`. With `keepFromEntryId`, the entry of the first input not yet
+ * answered, the cut never falls after that entry: the input and everything after it stay raw.
+ */
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
+	keepFromEntryId?: string,
 ): CompactionPreparation | undefined {
 	if (getCompactionTip(pathEntries)?.type === "compaction") return undefined;
 
@@ -1057,7 +1105,15 @@ export function prepareCompaction(
 	}
 	const boundaryEnd = projectedEntries.length;
 	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
-	const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
+	const cutPoint = findProjectedCutPoint(
+		projectedEntries,
+		boundaryStart,
+		boundaryEnd,
+		settings.keepRecentTokens,
+		keepFromEntryId === undefined
+			? undefined
+			: projectedEntries.findIndex((entry) => entry.sourceEntry.id === keepFromEntryId),
+	);
 
 	const firstKeptEntry = projectedEntries[cutPoint.firstKeptEntryIndex]?.sourceEntry;
 	if (!firstKeptEntry?.id) return undefined;

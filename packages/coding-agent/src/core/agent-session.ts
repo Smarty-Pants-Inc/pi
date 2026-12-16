@@ -100,6 +100,7 @@ import {
 	compact,
 	estimateContextTokens,
 	estimateProjectedContextTokens,
+	estimateProjectedMessagesTokens,
 	estimateTokens,
 	generateBranchSummary,
 	getCompactionTip,
@@ -168,6 +169,7 @@ import {
 	appendOwnedTerminalCustomMessage,
 	appendOwnedTerminalMessage,
 	type BranchSummaryEntry,
+	buildSessionProjection,
 	type CompactionEntry,
 	type ContextEditEntry,
 	freezeDetached,
@@ -814,6 +816,8 @@ export class AgentSession {
 	/** Settlement outcome of the compaction that stopped the run; a later synthetic turn_end cannot replace it. */
 	private _compactionStopOutcome: AgentActivityOutcome | undefined;
 	private _overflowRecoveryAttempted = false;
+	/** The prompt preflight ran a threshold summary counting its input; the request check then skips it. */
+	private _thresholdAttemptedForInput = false;
 	private _modelSwitchCompactionPending = false;
 	/** Admission waiters must wake before accepted triggers finish, unlike true-idle waiters. */
 	private _modelSwitchAdmissionWait: Promise<void> = Promise.resolve();
@@ -1401,7 +1405,7 @@ export class AgentSession {
 	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
 		if (model.contextWindow <= 0) return false;
 		return shouldCompact(
-			estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens,
+			estimateProjectedContextTokens(projection, this.sessionManager.getBranch(), { calibrate: true }).tokens,
 			model.contextWindow,
 			this.settingsManager.getCompactionSettings(this.model),
 		);
@@ -1417,7 +1421,8 @@ export class AgentSession {
 		}
 
 		const overflow =
-			estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens > model.contextWindow;
+			estimateProjectedContextTokens(projection, this.sessionManager.getBranch(), { calibrate: true }).tokens >
+			model.contextWindow;
 		const outcome = await this._runAutoCompaction("threshold", false);
 		if (outcome === "aborted" || (outcome === "failed" && overflow)) {
 			// A failed threshold summary does not stop a fitting request. Keep the hard
@@ -1432,6 +1437,108 @@ export class AgentSession {
 		// Raw projection estimates drive proactive compaction, not hard admission:
 		// request preparation, context transforms and conversion can deliberately omit it.
 		return { ...context, messages: this.sessionManager.buildSessionProjection().messages };
+	}
+
+	/**
+	 * Compact by threshold when the input appended since the last response (prompt, steer, follow-up,
+	 * persisted at its message_end) is what takes the projection over it. The prompt preflight and
+	 * prepareNextTurn check before that input is appended.
+	 */
+	private async _compactBeforeFreshInputRequest(): Promise<void> {
+		// The prompt preflight already ran a threshold summary for this input: one attempt per input.
+		const preflightAttempted = this._thresholdAttemptedForInput;
+		this._thresholdAttemptedForInput = false;
+		// A virtual selection is checked after routing, against the model the request is routed to.
+		const model = this.model;
+		if (preflightAttempted || !model || isVirtualModel(model)) return;
+		const projection = this.sessionManager.buildSessionProjection();
+		const lastResponse = projection.entries.findLastIndex((entry) =>
+			entry.messages.some((message) => message.role === "assistant" || message.role === "toolResult"),
+		);
+		// A system prompt update is not input, and compaction cannot shrink it.
+		const firstFresh = projection.entries
+			.slice(lastResponse + 1)
+			.find((entry) => entry.messages.some((message) => message.role !== "system"));
+		// Over the window by the plain estimate, admission in convertToLlm owns the request: it repairs
+		// oversized content before it compacts.
+		if (!firstFresh || estimateProjectedMessagesTokens(projection.messages) > model.contextWindow) return;
+		const settings = this.settingsManager.getCompactionSettings(model);
+		const branch = this.sessionManager.getBranch();
+		if (
+			!shouldCompact(
+				estimateProjectedContextTokens(projection, branch, { calibrate: true }).tokens,
+				model.contextWindow,
+				settings,
+			)
+		)
+			return;
+		// Over the threshold without the fresh input, prepareNextTurn owned it: it compacted, or its
+		// summary failed, and a failed threshold summary is not retried before every request. The history
+		// is estimated on its own, with the same calibration: subtracting the plain input from a calibrated
+		// total would count the input's calibrated excess as history.
+		const history = branch.slice(
+			0,
+			branch.findIndex((entry) => entry.id === firstFresh.sourceEntry.id),
+		);
+		if (
+			shouldCompact(
+				estimateProjectedContextTokens(buildSessionProjection(history), history, { calibrate: true }).tokens,
+				model.contextWindow,
+				settings,
+			)
+		)
+			return;
+		// The checkpoint replaces the history before the input with a wrapped summary. When even an empty
+		// summary would not leave a smaller fitting request (little history), no summary can help.
+		if (!this.#checkpointShrinksRequest("", firstFresh.sourceEntry.id)) return;
+		this.#ordinaryOwner?.assertNativeTokenReservation();
+		// The input is already in the projection, so no extra threshold input: a failed or declined
+		// summary still sends the request when the projection fits the window, as in the preflight.
+		// The fresh input stays raw: only the history before it is summarized. If the input alone does not
+		// fit, admission in convertToLlm and overflow recovery own the request, as before.
+		const outcome = await this._runAutoCompaction(
+			"threshold",
+			false,
+			undefined,
+			false,
+			[],
+			firstFresh.sourceEntry.id,
+		);
+		if (outcome === "aborted" || outcome === "failed") {
+			this._stopAfterCompactionFailure = true;
+			this._compactionStopOutcome = outcome === "aborted" ? "aborted" : "error";
+			this.agent.abort();
+			throw new Error(`Compaction ${outcome} before the assistant turn for new input`);
+		}
+	}
+
+	/**
+	 * Whether a checkpoint with `summary`, keeping the branch from `firstKeptEntryId`, leaves a request
+	 * that fits the window and is smaller than the current one, both estimated as admission does.
+	 */
+	#checkpointShrinksRequest(summary: string, firstKeptEntryId: string): boolean {
+		const contextWindow = this._limitsModel()?.contextWindow ?? 0;
+		const branch = this.sessionManager.getBranch();
+		const current = this.sessionManager.buildSessionProjection().messages;
+		const systemMessage = getCurrentSystemMessage(current);
+		// Never appended: it only projects the request the checkpoint would leave.
+		const checkpoint: CompactionEntry = {
+			type: "compaction",
+			id: "candidate-checkpoint",
+			parentId: branch.at(-1)?.id ?? null,
+			timestamp: new Date().toISOString(),
+			summary,
+			firstKeptEntryId,
+			tokensBefore: 0,
+			...(systemMessage ? { systemMessage } : {}),
+		};
+		const candidate = estimateProjectedMessagesTokens(
+			convertToLlm(buildSessionProjection([...branch, checkpoint]).messages),
+		);
+		return (
+			(contextWindow <= 0 || candidate <= contextWindow) &&
+			candidate < estimateProjectedMessagesTokens(convertToLlm(current))
+		);
 	}
 
 	private _installAgentRequestProjection(): void {
@@ -1501,6 +1608,8 @@ export class AgentSession {
 					? { model: requestModel, thinkingLevel: requestThinkingLevel }
 					: undefined;
 			this._failedResponse = undefined;
+			// Before request hooks see the fresh input. A replay repeats the physical request as sent.
+			if (!replayRequest) await this._compactBeforeFreshInputRequest();
 			const prepare = async () => {
 				const projection = this.sessionManager.buildSessionProjection();
 				const canonicalContext = {
@@ -1906,6 +2015,7 @@ export class AgentSession {
 		signal: AbortSignal,
 		overflowContextWindow?: number,
 		overflowRecovery = false,
+		keepFromEntryId?: string,
 	): Promise<{
 		pathEntries: SessionEntry[];
 		preparation: CompactionPreparation | undefined;
@@ -1946,7 +2056,7 @@ export class AgentSession {
 		const pathEntries = this.sessionManager.getBranch();
 		if (committedContextEdits) {
 			const projection = this.sessionManager.buildSessionProjection();
-			const contextTokens = estimateProjectedContextTokens(projection, pathEntries).tokens;
+			const contextTokens = estimateProjectedContextTokens(projection, pathEntries, { calibrate: true }).tokens;
 			const model = this.model;
 			if (reason === "threshold" && model && !shouldCompact(contextTokens, model.contextWindow, settings)) {
 				return { pathEntries, preparation: undefined, contextRepaired: true };
@@ -1960,11 +2070,42 @@ export class AgentSession {
 				return { pathEntries, preparation: undefined, contextRepaired: true };
 			}
 		}
-		return {
-			pathEntries,
-			preparation: prepareCompaction(pathEntries, settings),
-			contextRepaired: committedContextEdits,
-		};
+		let preparation = prepareCompaction(pathEntries, settings, keepFromEntryId);
+		const model = this.model;
+		if (!preparation && overflowRecovery && model) {
+			// The provider refused this context, but the keep budget covers all of it by the local
+			// estimate, which undercounts dense content. Retrying it unsummarized spends the one
+			// recovery on the same refusal, unless the repair left the context clearly small.
+			const projection = this.sessionManager.buildSessionProjection();
+			if (
+				estimateProjectedContextTokens(projection, pathEntries, { calibrate: true }).tokens >
+				(model.contextWindow - settings.reserveTokens) / 2
+			) {
+				// The planner counts the plain chars/4 estimate per entry, while the total above can be
+				// calibrated up to 2x by provider usage: half of that total keeps everything again. A
+				// quarter of the planner's own total summarizes most of the history whatever the calibration.
+				// That total is what the planner can cut: the entries after the latest checkpoint. A large
+				// earlier summary (projected first, never cut) would otherwise make the budget keep everything.
+				const checkpoint = projection.entries.findIndex(
+					(entry) => entry.sourceEntry.type === "compaction" && entry.messages.length > 0,
+				);
+				const plannedTokens = projection.entries
+					.slice(checkpoint + 1)
+					.reduce(
+						(sum, entry) => sum + entry.messages.reduce((tokens, message) => tokens + estimateTokens(message), 0),
+						0,
+					);
+				preparation = prepareCompaction(
+					pathEntries,
+					{
+						...settings,
+						keepRecentTokens: Math.min(settings.keepRecentTokens, Math.floor(plannedTokens / 4)),
+					},
+					keepFromEntryId,
+				);
+			}
+		}
+		return { pathEntries, preparation, contextRepaired: committedContextEdits };
 	}
 
 	private _reportInvalidBoundaryContinuation(event: "turn_end" | "agent_before_settle"): void {
@@ -5840,6 +5981,7 @@ export class AgentSession {
 		const tokens = estimateProjectedContextTokens(
 			this.sessionManager.buildSessionProjection(),
 			this.sessionManager.getBranch(),
+			{ calibrate: true },
 		).tokens;
 		if (tokens <= 0.8 * model.contextWindow) {
 			commit();
@@ -6819,7 +6961,7 @@ export class AgentSession {
 		const hasContextEdits = projection.entries.some((entry) => entry.sourceEntry.type === "context_edit");
 		const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
 		if (hasContextEdits) {
-			contextTokens = estimateProjectedContextTokens(projection, branch).tokens;
+			contextTokens = estimateProjectedContextTokens(projection, branch, { calibrate: true }).tokens;
 		} else if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
 			const messages = this.agent.state.messages;
 			const estimate = estimateContextTokens(messages);
@@ -6843,6 +6985,7 @@ export class AgentSession {
 			contextTokens = directContextTokens;
 		}
 		if (shouldCompact(contextTokens, contextWindow, settings)) {
+			if (pending) this._thresholdAttemptedForInput = true;
 			const outcome = pending
 				? await this._runAutoCompaction("threshold", false, undefined, false, pending)
 				: await this._runAutoCompaction("threshold", false);
@@ -6869,6 +7012,7 @@ export class AgentSession {
 		overflowContextWindow?: number,
 		contextOverflow = false,
 		thresholdInput?: AgentMessage[],
+		keepFromEntryId?: string,
 	): Promise<CompactionOutcome> {
 		const model = this.model;
 		const settings = this.settingsManager.getCompactionSettings(model);
@@ -6895,6 +7039,7 @@ export class AgentSession {
 				budget.signal,
 				overflowContextWindow,
 				contextOverflow && willRetry,
+				keepFromEntryId,
 			);
 			if (!preparation) {
 				budget.signal.throwIfAborted();
@@ -6984,6 +7129,18 @@ export class AgentSession {
 			budget.signal.throwIfAborted();
 
 			recordFailure = false;
+			// Before fresh input, a checkpoint must help: a summary larger than the history it replaces could
+			// make a fitting request fail. Discard it and send the request as it is.
+			if (keepFromEntryId !== undefined && !this.#checkpointShrinksRequest(summary, firstKeptEntryId)) {
+				await this._emitSessionCompactFailed(
+					{ reason, aborted: false, willRetry: false, fromExtension },
+					budget.signal,
+					false,
+					() =>
+						this._emit({ type: "compaction_end", reason, result: undefined, aborted: false, willRetry: false }),
+				);
+				return false;
+			}
 			const compactionId = this.sessionManager.appendCompaction(
 				summary,
 				firstKeptEntryId,
