@@ -692,8 +692,33 @@ describe("resolveCliModel", () => {
 
 describe("default model selection", () => {
 	test("openai defaults track current models", () => {
-		expect(defaultModelPerProvider.openai).toBe("gpt-6.2-sol");
-		expect(defaultModelPerProvider["openai-codex"]).toBe("gpt-6.2-sol");
+		expect(defaultModelPerProvider.openai).toBe("gpt-6.3-astra");
+		expect(defaultModelPerProvider.azure).toBe("gpt-6.3-astra");
+		expect(defaultModelPerProvider["openai-codex"]).toBe("gpt-6.3-astra");
+	});
+
+	// GPT-6.2 is retired for defaults: no provider default may name or resolve to a gpt-6.2* model.
+	test("no default resolves to a gpt-6.2 model", async () => {
+		for (const [provider, defaultId] of Object.entries(defaultModelPerProvider)) {
+			expect(defaultId, `${provider} default`).not.toMatch(/gpt-6\.2/);
+		}
+		const credentials = {
+			openai: { type: "api_key", key: "test-key" },
+			azure: { type: "api_key", key: "test-key" },
+			"openai-codex": {
+				type: "oauth",
+				access: "test-token",
+				refresh: "refresh-token",
+				expires: Date.now() + 3_600_000,
+			},
+		} as const;
+		for (const [provider, credential] of Object.entries(credentials)) {
+			const authStorage = AuthStorage.inMemory({ [provider]: credential });
+			const modelRuntime = getModelRuntime(await createModelRegistry(authStorage));
+			const result = await findInitialModel({ scopedModels: [], isContinuing: false, modelRuntime });
+			expect(result.model?.provider, `${provider} initial model provider`).toBe(provider);
+			expect(result.model?.id, `${provider} initial model`).not.toMatch(/gpt-6\.2/);
+		}
 	});
 
 	test("zai, minimax, cerebras, and ant-ling defaults track current models", () => {
