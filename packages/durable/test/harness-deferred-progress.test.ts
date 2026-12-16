@@ -113,7 +113,8 @@ describe("generation partials", () => {
 		await harness.close(context);
 	});
 
-	it("converts what was stored into the aborted entry after a crash, and retries the charged attempt", async () => {
+	// pi#171: the stored partial holds answer output, so the charged attempt is not sent again.
+	it("converts what was stored into the aborted entry after a crash, and ends the run without resending", async () => {
 		const storage = new ControlledStorage();
 		const setup = slowSetup(150);
 		setup.faux.setResponses([fauxAssistantMessage(LONG)]);
@@ -144,14 +145,16 @@ describe("generation partials", () => {
 		expect(inMemory.startsWith(stored)).toBe(true);
 		expect(replica).toEqual(await storedLive(storage, opened.root.id));
 
+		const calls = setup.faux.state.callCount;
 		setup.faux.setResponses([fauxAssistantMessage("answer")]);
 		opened = await open(storage, setup);
-		expect((await (await opened.harness.submission(submission.id, context))!.wait(context)).status).toBe("done");
-		expect(answers(await allEntries(opened.root))).toEqual([
-			{ text: stored, stopReason: "aborted" },
-			{ text: "answer", stopReason: "stop" },
-		]);
-		expect(await opened.harness.snapshot(LiveDoc, opened.root.id, context)).toEqual({});
+		expect(await (await opened.harness.submission(submission.id, context))!.wait(context)).toMatchObject({
+			status: "unanswered",
+			reason: "interrupted",
+		});
+		expect(setup.faux.state.callCount).toBe(calls);
+		expect(answers(await allEntries(opened.root))).toEqual([{ text: stored, stopReason: "aborted" }]);
+		expect((await opened.harness.snapshot(LiveDoc, opened.root.id, context))?.generation).toBeUndefined();
 		await opened.harness.close(context);
 	});
 
@@ -189,21 +192,21 @@ describe("generation partials", () => {
 		await crash(opened.harness);
 		expect(storedText(await storedLive(storage, opened.root.id))).toBe(stored);
 
-		// Crash again while the resend streams: its conversion is stored, its own partials only held.
-		setup.settings.progress = { persistWithinMs: Number.POSITIVE_INFINITY };
-		setup.faux.setResponses([fauxAssistantMessage(LONG)]);
-		opened = await open(storage, setup);
-		await waitFor(() => (opened.memory.at(-1)?.length ?? 0) > 40);
-		await crash(opened.harness);
-		expect(storedText(await storedLive(storage, opened.root.id))).toBeUndefined();
-
+		// The conversion ends the run in the same commit; the answer output is not sent again (pi#171).
+		const calls = setup.faux.state.callCount;
 		setup.faux.setResponses([fauxAssistantMessage("answer")]);
 		opened = await open(storage, setup);
-		expect((await (await opened.harness.submission(submission.id, context))!.wait(context)).status).toBe("done");
-		expect(answers(await allEntries(opened.root))).toEqual([
-			{ text: stored, stopReason: "aborted" },
-			{ text: "answer", stopReason: "stop" },
-		]);
+		expect(await (await opened.harness.submission(submission.id, context))!.wait(context)).toMatchObject({
+			status: "unanswered",
+			reason: "interrupted",
+		});
+		expect(storedText(await storedLive(storage, opened.root.id))).toBeUndefined();
+
+		// Crash again after the conversion: it is not repeated.
+		await crash(opened.harness);
+		opened = await open(storage, setup);
+		expect(answers(await allEntries(opened.root))).toEqual([{ text: stored, stopReason: "aborted" }]);
+		expect(setup.faux.state.callCount).toBe(calls);
 		await opened.harness.close(context);
 	});
 

@@ -304,7 +304,8 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 		},
 		request: async (task, runtime, context, writeUnderAbortMark?: AbortMarkPartialWriter) => {
 			if (cutOffTooOften(task, runtime)) return endCutOff(runtime, task, context);
-			// A host crash charges the attempt; a clean close resumes this same request below.
+			// A host crash charges the attempt, and ends the run after answer output (pi#171); a clean close resumes this same
+			// request below.
 			if (task.restarts !== undefined) return interrupted(runtime, task.state.checkpoint, context);
 			const { attempt, compacted, model: ref, thinkingLevel, streamOptions, cutoff } = task.state.checkpoint;
 			const conversationId = runtime.conversationId;
@@ -618,7 +619,9 @@ async function failModelError(runtime: Runtime, text: string, context: Context):
 /**
  * The host stopped while this attempt's request or poll was in flight (`TaskRecord.restarts`): a failed attempt under
  * `settings.retry` (spec §8.3). The committed partial becomes an aborted entry; the next attempt follows the backoff, a
- * poll's by polling its deferred response again, or, with no retry left, the run ends `interrupted`.
+ * poll's by polling its deferred response again, or, with no retry left, the run ends `interrupted`. A request whose
+ * committed partial holds answer output also ends `interrupted`: resending it would repeat output that durable
+ * observers already saw (pi#171).
  */
 async function interrupted(
 	runtime: Runtime,
@@ -638,9 +641,12 @@ async function interrupted(
 	// A run that ends does not leave the provider's job running.
 	if (!retry && polled !== undefined) await cancelDeferred(runtime, polled, context);
 	await runtime.commit(async (tx): Promise<Next> => {
-		// Read before the first table write; only a failure uses it.
-		const failure = retry ? undefined : await prepareFailure(tx, runtime);
 		const live = await tx.doc(LiveDoc, runtime.conversationId);
+		// pi#171: the stream observation died with the host; the committed partial is what observers saw.
+		const partial = polled === undefined ? (live.generation?.message as AssistantMessage | undefined) : undefined;
+		const answered = partial !== undefined && hasAssistantAnswerOutput(partial);
+		// Read before the first table write; only a failure uses it.
+		const failure = retry && !answered ? undefined : await prepareFailure(tx, runtime);
 		await convertPartial(tx, live, runtime.conversationId);
 		if (failure === undefined) {
 			live.generation = { attempt, retry: { from, at: until, error: text } };
@@ -658,10 +664,11 @@ async function interrupted(
 			const next = { phase: "retry", attempt, ...(compacted === undefined ? {} : { compacted }), until, ...poll };
 			return { status: "sleeping", checkpoint: next as GenerationCheckpoint, until };
 		}
-		await endFailedRun(tx, runtime, live, failure, { status: "unanswered", reason: "interrupted", detail: text });
+		const detail = answered ? `${text}; its answer output is not sent again` : text;
+		await endFailedRun(tx, runtime, live, failure, { status: "unanswered", reason: "interrupted", detail });
 		return {
 			status: "terminal",
-			outcome: { status: "failed", error: { message: text, detail: { reason: "interrupted" } } },
+			outcome: { status: "failed", error: { message: detail, detail: { reason: "interrupted" } } },
 		};
 	}, context);
 }
