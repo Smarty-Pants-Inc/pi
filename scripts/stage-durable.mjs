@@ -24,7 +24,26 @@ const specifier = manifest.overrides[name];
 assert.ok(specifier.startsWith("file:") && resolve(consumer, specifier.slice(5)) === tarball);
 manifest.dependencies[name] = specifier;
 writeFileSync(manifestPath, `${JSON.stringify(manifest, null, "\t")}\n`);
-execFileSync("npm", ["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], {
+
+// Stage offline from the npm cache the checkout's frozen install (`npm ci`) filled. That
+// cache holds tarballs, not registry metadata, so lock pi-durable's registry dependencies
+// that the consumer lacks to the checkout's own lock entries. Run from the checkout root.
+const consumerLockPath = join(consumer, "package-lock.json");
+const consumerLock = JSON.parse(readFileSync(consumerLockPath, "utf8"));
+const frozen = JSON.parse(readFileSync("package-lock.json", "utf8")).packages;
+const workspace = Object.values(frozen).find((entry) => entry.name === name);
+assert.ok(workspace, `Missing ${name} in the checkout's package-lock.json`);
+const pending = Object.keys(workspace.dependencies ?? {});
+while (pending.length > 0) {
+	const key = `node_modules/${pending.pop()}`;
+	const entry = frozen[key];
+	// Linked workspaces install from the staged tarballs through the overrides.
+	if (!entry || entry.link || consumerLock.packages[key]) continue;
+	consumerLock.packages[key] = entry;
+	pending.push(...Object.keys({ ...entry.dependencies, ...entry.optionalDependencies }));
+}
+writeFileSync(consumerLockPath, `${JSON.stringify(consumerLock, null, 2)}\n`);
+execFileSync("npm", ["install", "--offline", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], {
 	cwd: consumer,
 	stdio: "inherit",
 });
