@@ -10,6 +10,7 @@ import {
 	type FauxResponseStep,
 	fauxAssistantMessage,
 	fauxText,
+	fauxThinking,
 	fauxToolCall,
 	type Message,
 	type Models,
@@ -105,6 +106,17 @@ function streaming(): ChatSetup {
 	return setup;
 }
 
+/**
+ * As `streaming`, but the model only reasons: a crashed attempt may be resent only before answer output (pi#171). Retry
+ * is off on this host, so the reasoning partial is committed instead of held; the reopening host's policy charges it.
+ */
+function thinking(): ChatSetup {
+	const setup = streaming();
+	setup.faux.setResponses([fauxAssistantMessage([fauxThinking("z".repeat(400))])]);
+	setup.settings.retry = { enabled: false };
+	return setup;
+}
+
 /** Submit an input to a fresh chat at `path` and crash once its streamed partial is stored. */
 async function crashWhileStreaming(path: string, setup: ChatSetup) {
 	const opened = await open(path, setup);
@@ -140,9 +152,7 @@ async function settled(harness: Harness, id: SubmissionId) {
 describe("a generation interrupted while the model answers (#11139)", () => {
 	it("charges the attempt: keeps the partial, waits for the retry backoff, and answers on the next attempt", async () => {
 		const path = await sqlitePath();
-		const first = streaming();
-		first.settings.retry = { enabled: true, maxRetries: 2, baseDelayMs: 1 };
-		const { id, taskId } = await crashWhileStreaming(path, first);
+		const { id, taskId } = await crashWhileStreaming(path, thinking());
 
 		const setup = chatSetup();
 		setup.settings.retry = { enabled: true, maxRetries: 2, baseDelayMs: 1 };
@@ -155,7 +165,8 @@ describe("a generation interrupted while the model answers (#11139)", () => {
 		]);
 		const opened = await open(path, setup);
 		const values = liveValues(opened.harness);
-		const partial = textOf((await live(opened.harness)).generation?.message as Message)!;
+		const partial = (await live(opened.harness)).generation?.message as AssistantMessage;
+		expect(partial.content.map((block) => block.type)).toEqual(["thinking"]);
 		expect((await opened.harness.getTask(taskId, context))?.restarts).toBe(1);
 		opened.harness.resume();
 		expect((await settled(opened.harness, id)).status).toBe("done");
@@ -174,7 +185,7 @@ describe("a generation interrupted while the model answers (#11139)", () => {
 		expect(entries.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant", "pi.assistant"]);
 		const converted = entries[1]!.model![0] as AssistantMessage;
 		expect(converted.stopReason).toBe("aborted");
-		expect(textOf(converted)).toBe(partial);
+		expect(converted.content).toEqual(partial.content);
 		// The aborted partial is excluded from the next request.
 		expect(sent).toEqual([["user"]]);
 		expect(await live(opened.harness)).toEqual({});
@@ -183,9 +194,7 @@ describe("a generation interrupted while the model answers (#11139)", () => {
 
 	it("sleeps the backoff of `settings.retry` before the next attempt", async () => {
 		const path = await sqlitePath();
-		const first = streaming();
-		first.settings.retry = { enabled: true, maxRetries: 2, baseDelayMs: 60_000 };
-		const { taskId } = await crashWhileStreaming(path, first);
+		const { taskId } = await crashWhileStreaming(path, thinking());
 
 		const setup = chatSetup();
 		setup.settings.retry = { enabled: true, maxRetries: 2, baseDelayMs: 60_000 };
@@ -207,11 +216,9 @@ describe("a generation interrupted while the model answers (#11139)", () => {
 
 	it("ends the run interrupted once no retry is left, keeping every partial", async () => {
 		const path = await sqlitePath();
-		const first = streaming();
-		first.settings.retry = { enabled: true, maxRetries: 1, baseDelayMs: 1 };
-		const { id, taskId } = await crashWhileStreaming(path, first);
-		// Attempt 2 is interrupted too.
-		const second = streaming();
+		const { id, taskId } = await crashWhileStreaming(path, thinking());
+		// Attempt 2 is interrupted too; it is past `maxRetries`, so its reasoning partial is committed.
+		const second = thinking();
 		second.settings.retry = { enabled: true, maxRetries: 1, baseDelayMs: 1 };
 		await crashAgain(path, second, taskId);
 
@@ -252,6 +259,40 @@ describe("a generation interrupted while the model answers (#11139)", () => {
 		const opened = await open(path, setup);
 		opened.harness.resume();
 		expect(await settled(opened.harness, id)).toMatchObject({ status: "unanswered", reason: "interrupted" });
+		await opened.harness.close(context);
+	});
+
+	// pi#171 (smarty-dev#23789 review-4): answer output observers saw is never sent again, after a crash as after a
+	// clean close, even with retries left. The partial is kept once, as an aborted entry, and the run ends interrupted.
+	it("ends the run without resending when the crashed attempt committed answer output", async () => {
+		const path = await sqlitePath();
+		const first = streaming();
+		first.settings.retry = { enabled: true, maxRetries: 2, baseDelayMs: 1 };
+		const { id, taskId } = await crashWhileStreaming(path, first);
+
+		const setup = chatSetup();
+		setup.settings.retry = { enabled: true, maxRetries: 2, baseDelayMs: 1 };
+		setup.faux.setResponses([fauxAssistantMessage("answer")]);
+		const opened = await open(path, setup);
+		const partial = textOf((await live(opened.harness)).generation?.message as Message)!;
+		expect(partial.length).toBeGreaterThan(0);
+		expect((await opened.harness.getTask(taskId, context))?.restarts).toBe(1);
+		opened.harness.resume();
+		const text = "The host stopped while the model was answering, on attempt 1; its answer output is not sent again";
+		expect(await settled(opened.harness, id)).toMatchObject({
+			status: "unanswered",
+			reason: "interrupted",
+			detail: text,
+		});
+		expect(setup.faux.state.callCount).toBe(0);
+		const entries = await allEntries(opened.root);
+		expect(entries.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant"]);
+		const converted = entries[1]!.model![0] as AssistantMessage;
+		expect(converted.stopReason).toBe("aborted");
+		expect(textOf(converted)).toBe(partial);
+		expect(await live(opened.harness)).toEqual({
+			runFailure: { taskId, inputs: [id], reason: "interrupted", detail: text, first: expect.any(Number) },
+		});
 		await opened.harness.close(context);
 	});
 
@@ -602,9 +643,7 @@ describe("crash edges (#11139)", () => {
 
 	it("charges a request once when a crash is followed by a clean close before the charge", async () => {
 		const path = await sqlitePath();
-		const first = streaming();
-		first.settings.retry = { enabled: true, maxRetries: 3, baseDelayMs: 1 };
-		const { id, taskId } = await crashWhileStreaming(path, first);
+		const { id, taskId } = await crashWhileStreaming(path, thinking());
 		const setup = chatSetup();
 		setup.settings.retry = { enabled: true, maxRetries: 3, baseDelayMs: 1 };
 		setup.faux.setResponses([fauxAssistantMessage("answer")]);
