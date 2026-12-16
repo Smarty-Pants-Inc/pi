@@ -3910,6 +3910,11 @@ export class InteractiveMode {
 					this.defaultEditor.onEscape = this.retryEscapeHandler;
 					this.retryEscapeHandler = undefined;
 				}
+				// Input still held after its compaction ended (the compaction failed or was cancelled, or the
+				// transfer failed) joins this run as a steer. Otherwise runs started by extensions
+				// (sendMessage with triggerTurn) keep it waiting until Esc.
+				if (this.compactionQueuedMessages.length > 0 && !this.session.isCompacting)
+					void this.flushCompactionQueue({ willRetry: false });
 				break;
 
 			case "turn_start":
