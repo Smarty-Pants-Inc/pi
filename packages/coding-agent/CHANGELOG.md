@@ -9,6 +9,7 @@
 
 ### Changed
 
+- The default model for the `openai`, `azure`, and `openai-codex` providers is now GPT-6.3 Astra (`gpt-6.3-astra`) instead of GPT-6.2 Sol; GPT-6.3 Astra costs more per token ($8/$40 per million input/output tokens instead of $2/$10)
 - `@` file completion in the editor inserts selected files and folders as plain paths, without the `@` ([#12758](https://github.com/earendil-works/pi/issues/12758))
 
 ### Fixed
