@@ -975,19 +975,40 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 					attempt(() => date[key]("en-US", { timeZone: "America/New_York", hour: "numeric" })),
 				);
 				const utc = attempt(() => date.toLocaleString("en-US", { timeZone: "UTC" }));
+				let zoneRead = false;
+				const invalidOptions = {
+					get timeZone() {
+						zoneRead = true;
+						throw new Error("timeZone read");
+					},
+				};
 				return {
 					zoned,
+					offsetZone: attempt(() => date.toLocaleTimeString("en-US", { timeZone: "+05:30" })),
 					utcShowsOwnClock: date.getTimezoneOffset() === 0 ? utc === date.toLocaleString() : utc.startsWith("RangeError: "),
 					unzoned: date.toLocaleString("en-US", { hour: "numeric" }) === date.toLocaleString(),
 					invalid: new Date(NaN).toLocaleString("en-US", { timeZone: "America/New_York" }),
+					invalidWithGetter: attempt(() => new Date(NaN).toLocaleString("en-US", invalidOptions)),
+					zoneRead,
 					length: Date.prototype.toLocaleString.length,
 				};
 			`);
 			expect(result).toMatchObject({
 				ok: true,
-				value: { utcShowsOwnClock: true, unzoned: true, invalid: "Invalid Date", length: 0 },
+				value: {
+					utcShowsOwnClock: true,
+					unzoned: true,
+					invalid: "Invalid Date",
+					invalidWithGetter: "Invalid Date",
+					zoneRead: false,
+					length: 0,
+				},
 			});
 			if (!result.ok) return;
+			// The asked-for zone is named only in the message; the shell example is a fixed zone that works.
+			expect((result.value as { offsetZone: string }).offsetZone).toMatch(
+				/^RangeError: Date\.prototype\.toLocaleTimeString cannot show the time zone "\+05:30": .* TZ=America\/New_York date -d @1797474437$/,
+			);
 			const { zoned } = result.value as { zoned: string[] };
 			expect(zoned).toHaveLength(3);
 			for (const [index, key] of ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"].entries()) {
