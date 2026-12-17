@@ -56,6 +56,43 @@ const IMAGE_HELPER_EXPECTS =
 export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson, storeJson, pendingJson) {
 	"use strict";
 
+	// QuickJS has no Intl, and its Date toLocale methods ignore their locales and options: a time zone asked
+	// for comes back as the VM's own clock, with nothing to show it was dropped. A zone the VM cannot show
+	// throws instead. UTC passes when the VM's own offset is zero, since the VM's clock is then right.
+	// An invalid date returns Invalid Date before the options are read, as with Intl. The error names the
+	// asked-for zone only as text: its shell example uses a fixed zone, because date silently shows UTC
+	// for a TZ value it does not know, such as a fixed offset like +05:30.
+	(function refuseUnsupportedTimeZones() {
+		const datePrototype = Date.prototype;
+		const getTime = datePrototype.getTime;
+		const getTimezoneOffset = datePrototype.getTimezoneOffset;
+		const ZERO_OFFSET_ZONES = new Set(["UTC", "ETC/UTC", "GMT", "ETC/GMT"]);
+		for (const key of ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"]) {
+			const original = datePrototype[key];
+			const method = {
+				[key](locales, options) {
+					const time = getTime.call(this);
+					const zone = time !== time || options === undefined || options === null ? undefined : options.timeZone;
+					if (zone !== undefined) {
+						const name = String(zone);
+						const offset = getTimezoneOffset.call(this);
+						if (!(offset === 0 && ZERO_OFFSET_ZONES.has(name.toUpperCase()))) {
+							throw new RangeError(
+								"Date.prototype." + key + " cannot show the time zone " + JSON.stringify(name) +
+									": this sandbox has no Intl, so dates show only its own clock (UTC offset " + -offset +
+									" minutes). Convert the time outside the sandbox with an IANA zone name (date shows UTC, with no error, for a name it does not know)," +
+									" for example in a shell: TZ=America/New_York date -d @" + Math.floor(time / 1000),
+							);
+						}
+					}
+					return original.apply(this, arguments);
+				},
+			}[key];
+			Object.defineProperty(method, "length", { value: 0 });
+			Object.defineProperty(datePrototype, key, { value: method, writable: true, enumerable: false, configurable: true });
+		}
+	})();
+
 	// Freeze every object reachable from the built-in globals, plus the intrinsics that are only
 	// reachable from instances (iterator and generator prototypes, %TypedArray%).
 	//
