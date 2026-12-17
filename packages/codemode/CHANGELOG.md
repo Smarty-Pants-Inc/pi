@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `Date.prototype.toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` throw a `RangeError` when asked for a `timeZone` the sandbox cannot show. QuickJS has no `Intl` and ignored the option, so a script that asked for another zone got the VM's own clock with nothing to show the zone was dropped. `UTC` still works where the VM's offset is zero
+
 ## [1.10.0] - 2026-12-11
 
 ### Added

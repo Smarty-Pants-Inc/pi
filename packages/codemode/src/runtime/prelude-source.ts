@@ -56,6 +56,39 @@ const IMAGE_HELPER_EXPECTS =
 export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson, storeJson, pendingJson) {
 	"use strict";
 
+	// QuickJS has no Intl, and its Date toLocale methods ignore their locales and options: a time zone asked
+	// for comes back as the VM's own clock, with nothing to show it was dropped. A zone the VM cannot show
+	// throws instead. UTC passes when the VM's own offset is zero, since the VM's clock is then right.
+	(function refuseUnsupportedTimeZones() {
+		const datePrototype = Date.prototype;
+		const getTime = datePrototype.getTime;
+		const getTimezoneOffset = datePrototype.getTimezoneOffset;
+		const ZERO_OFFSET_ZONES = new Set(["UTC", "ETC/UTC", "GMT", "ETC/GMT"]);
+		for (const key of ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"]) {
+			const original = datePrototype[key];
+			const method = {
+				[key](locales, options) {
+					const zone = options === undefined || options === null ? undefined : options.timeZone;
+					const time = getTime.call(this);
+					if (zone !== undefined && time === time) {
+						const offset = getTimezoneOffset.call(this);
+						if (!(offset === 0 && ZERO_OFFSET_ZONES.has(String(zone).toUpperCase()))) {
+							throw new RangeError(
+								"Date.prototype." + key + " cannot show the time zone " + JSON.stringify(String(zone)) +
+									": this sandbox has no Intl, so dates show only its own clock (UTC offset " + -offset +
+									" minutes). Convert the time outside the sandbox, for example in a shell: TZ=" + String(zone) +
+									" date -d @" + Math.floor(time / 1000),
+							);
+						}
+					}
+					return original.apply(this, arguments);
+				},
+			}[key];
+			Object.defineProperty(method, "length", { value: 0 });
+			Object.defineProperty(datePrototype, key, { value: method, writable: true, enumerable: false, configurable: true });
+		}
+	})();
+
 	// Freeze every object reachable from the built-in globals, plus the intrinsics that are only
 	// reachable from instances (iterator and generator prototypes, %TypedArray%).
 	//
