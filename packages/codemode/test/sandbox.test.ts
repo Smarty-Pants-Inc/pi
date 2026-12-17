@@ -961,6 +961,66 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			});
 		});
 
+		it("throws when a date is asked for a time zone it cannot show, instead of showing its own clock", async () => {
+			const sandbox = createSandbox();
+			const result = await sandbox.execute(`
+				const date = new Date("2026-12-17T02:27:17Z");
+				const attempt = (call) => {
+					try {
+						return call();
+					} catch (error) {
+						return error.name + ": " + error.message;
+					}
+				};
+				const zoned = ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"].map((key) =>
+					attempt(() => date[key]("en-US", { timeZone: "America/New_York", hour: "numeric" })),
+				);
+				const utc = attempt(() => date.toLocaleString("en-US", { timeZone: "UTC" }));
+				let zoneRead = false;
+				const invalidOptions = {
+					get timeZone() {
+						zoneRead = true;
+						throw new Error("timeZone read");
+					},
+				};
+				return {
+					zoned,
+					offsetZone: attempt(() => date.toLocaleTimeString("en-US", { timeZone: "+05:30" })),
+					utcShowsOwnClock: date.getTimezoneOffset() === 0 ? utc === date.toLocaleString() : utc.startsWith("RangeError: "),
+					unzoned: date.toLocaleString("en-US", { hour: "numeric" }) === date.toLocaleString(),
+					invalid: new Date(NaN).toLocaleString("en-US", { timeZone: "America/New_York" }),
+					invalidWithGetter: attempt(() => new Date(NaN).toLocaleString("en-US", invalidOptions)),
+					zoneRead,
+					length: Date.prototype.toLocaleString.length,
+				};
+			`);
+			expect(result).toMatchObject({
+				ok: true,
+				value: {
+					utcShowsOwnClock: true,
+					unzoned: true,
+					invalid: "Invalid Date",
+					invalidWithGetter: "Invalid Date",
+					zoneRead: false,
+					length: 0,
+				},
+			});
+			if (!result.ok) return;
+			// The asked-for zone is named only in the message; the shell example is a fixed zone that works.
+			expect((result.value as { offsetZone: string }).offsetZone).toMatch(
+				/^RangeError: Date\.prototype\.toLocaleTimeString cannot show the time zone "\+05:30": .* TZ=America\/New_York date -d @1797474437$/,
+			);
+			const { zoned } = result.value as { zoned: string[] };
+			expect(zoned).toHaveLength(3);
+			for (const [index, key] of ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"].entries()) {
+				expect(zoned[index]).toMatch(
+					new RegExp(
+						`^RangeError: Date\\.prototype\\.${key} cannot show the time zone "America/New_York": this sandbox has no Intl.*TZ=America/New_York date -d @1797474437$`,
+					),
+				);
+			}
+		});
+
 		it("reports errors whose name or message is not a string", async () => {
 			const sandbox = createSandbox();
 			const result = await sandbox.execute("const error = new Error('x'); error.message = 42; throw error;");
