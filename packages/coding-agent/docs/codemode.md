@@ -6,7 +6,7 @@ The `codemode` tool lets the model write a JavaScript script that calls pi's oth
 
 ## Scripts
 
-The tool input is raw JavaScript source, not JSON and not a markdown code fence. It runs as the body of an async function in a QuickJS sandbox, so top-level `await` and `return` work. The sandbox has no Node APIs, file system, network, or timers; scripts reach the outside world only through tools and `models`.
+The tool input is raw JavaScript source, not JSON and not a markdown code fence. It runs as the body of an async function in a QuickJS sandbox, so top-level `await` and `return` work. The sandbox has no Node APIs, file system, network, or timers; scripts reach the outside world only through tools and `models`. It has no `Intl` either: dates show the sandbox's own clock, which is UTC on a host that runs in UTC, and a `Date` method asked for another `timeZone` (`toLocaleString`, `toLocaleDateString`, `toLocaleTimeString`) throws a `RangeError` instead of returning that clock. Convert times to another zone with a tool, for example `TZ=America/New_York date -d @<seconds>` in a shell.
 
 A script may start with an options line. It must be the first line; an options line anywhere else fails the call before the script runs:
 
