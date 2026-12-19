@@ -31,6 +31,10 @@ function stripAll<TModel extends AnyModel>(models: readonly TModel[]): TModel[] 
 /**
  * The provider with `compat.allowedFallbackModels` removed from the models it lists. Requests are
  * untouched: a model that carries the list because the user configured it keeps it.
+ *
+ * Only the catalog listing is stripped. The credential filters (`filterModels`, `filterAllModels`)
+ * pass through as they are: they select among the models they are given, which by then carry the
+ * models.json layers, so stripping their results would drop a list the user set.
  */
 export function withoutCatalogFallbacks(provider: Provider): Provider {
 	const { getAllModels, filterModels, filterAllModels } = provider;
@@ -38,9 +42,8 @@ export function withoutCatalogFallbacks(provider: Provider): Provider {
 		...provider,
 		getModels: () => stripAll(provider.getModels()),
 		getAllModels: getAllModels && (() => stripAll(getAllModels.call(provider))),
-		filterModels: filterModels && ((models, credential) => stripAll(filterModels.call(provider, models, credential))),
-		filterAllModels:
-			filterAllModels && ((models, credential) => stripAll(filterAllModels.call(provider, models, credential))),
+		filterModels: filterModels && ((models, credential) => filterModels.call(provider, models, credential)),
+		filterAllModels: filterAllModels && ((models, credential) => filterAllModels.call(provider, models, credential)),
 		stream: (model, context, options) => provider.stream(model, context, options),
 		streamSimple: (model, context, options) => provider.streamSimple(model, context, options),
 	};
