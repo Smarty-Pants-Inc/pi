@@ -10,6 +10,7 @@
 ### Changed
 
 - The default model for the `openai`, `azure`, and `openai-codex` providers is now GPT-6.3 Astra (`gpt-6.3-astra`) instead of GPT-6.2 Sol; GPT-6.3 Astra costs more per token ($8/$40 per million input/output tokens instead of $2/$10)
+- Pi no longer turns on the Anthropic server-side refusal fallback that the built-in model catalog lists for some Claude models: a refusal now ends the turn with the refusal error instead of being answered by another model. Setting `compat.allowedFallbackModels` for a model in `models.json` still turns it on.
 - `@` file completion in the editor inserts selected files and folders as plain paths, without the `@` ([#12758](https://github.com/earendil-works/pi/issues/12758))
 
 ### Fixed

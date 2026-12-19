@@ -79,6 +79,7 @@ import { fitRequestImages, RequestTooLargeError } from "@earendil-works/pi-ai/ut
 import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import { AuthStorage as DefaultAuthStorage, ReadOnlyAuthStorage } from "./auth-storage.ts";
+import { withoutCatalogFallbacks } from "./catalog-fallback-policy.ts";
 import { ModelConfig } from "./model-config.ts";
 import { ModelPolicyError, type ModelPolicyTarget } from "./model-policy.ts";
 import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
@@ -366,10 +367,13 @@ export class ModelRuntime implements Models {
 
 	/** The provider without virtual models, or undefined when nothing defines it. */
 	private composeProvider(providerId: string): Provider | undefined {
-		const base = this.nativeExtensionProviders.get(providerId) ?? this.builtins.get(providerId);
+		const builtin = this.builtins.get(providerId);
+		// Catalog models carry no server-side refusal fallback; models.json can still set one.
+		const base = this.nativeExtensionProviders.get(providerId) ?? (builtin && withoutCatalogFallbacks(builtin));
 		const extension = this.extensionProviders.get(providerId);
 		if (!this.config.getProvider(providerId) && !extension) {
-			// No overlays: use the builtin untouched so its auth/login/stream behavior is exact.
+			// No overlays: use the builtin as is (apart from the catalog fallbacks above) so its
+			// auth/login/stream behavior is exact.
 			this.compositionErrors.delete(providerId);
 			return base;
 		}
