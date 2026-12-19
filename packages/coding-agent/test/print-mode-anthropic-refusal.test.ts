@@ -1,53 +1,49 @@
-// A provider refusal must reach the user, not be answered by another model. This runs the real
-// print/agent/runtime path with built-in Claude models as pi's model runtime loads them from the
-// catalog (no fallback setting in models.json) and synthetic HTTP only. The stand-in behaves like
-// the server: when a request asks for a server-side fallback, a fallback model answers in place of
-// the refusal; when it does not, the requested model refuses with stop_reason "refusal".
-import { mkdtempSync, rmSync } from "node:fs";
+// A provider refusal must reach the user, not be answered by another model.
+//
+// Black-box: this starts the pi CLI as a process in print mode with a built-in Claude model whose
+// catalog entry lists a server-side refusal fallback, and checks only what the process sends over
+// HTTP and what the user sees (stdout, stderr, exit code). A local HTTP endpoint stands in for the
+// Messages API and behaves like the server: when a request asks for a server-side fallback, the
+// fallback model answers in place of the refusal; when it does not, the requested model refuses.
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AgentSession } from "../src/core/agent-session.ts";
-import { AgentSessionRuntime, type CreateAgentSessionRuntimeFactory } from "../src/core/agent-session-runtime.ts";
-import { ModelRuntime } from "../src/core/model-runtime.ts";
-import { writeRawStdout } from "../src/core/output-guard.ts";
-import { createAgentSession } from "../src/core/sdk.ts";
-import { SessionManager } from "../src/core/session-manager.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
-import { runPrintMode } from "../src/modes/print-mode.ts";
-import { createTestResourceLoader } from "./utilities.ts";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
 
-// Capture what print mode would write to stdout: the user must not read another model's answer.
-vi.mock("../src/core/output-guard.ts", () => ({
-	writeRawStdout: vi.fn(),
-	flushRawStdout: async () => {},
-	waitForRawStdoutBackpressure: async () => {},
-}));
+const cliPath = resolve(__dirname, "../src/cli.ts");
+// --import takes a module specifier, not a filesystem path.
+const sourceResolverUrl = pathToFileURL(resolve(__dirname, "../src/experimental/source-resolver.ts")).href;
 
-type SentRequest = { beta: string | null; body: { model?: string; fallbacks?: { model: string }[] } };
+type SentRequest = {
+	path: string;
+	beta: string | undefined;
+	body: { model?: string; fallbacks?: { model: string }[] };
+};
 
-let session: AgentSession | undefined;
-let directory: string | undefined;
+const tempDirs: string[] = [];
+const servers: Server[] = [];
+
 afterEach(async () => {
-	await session?.abort();
-	session?.dispose();
-	session = undefined;
-	if (directory) rmSync(directory, { recursive: true, force: true });
-	directory = undefined;
-	vi.unstubAllGlobals();
-	vi.restoreAllMocks();
-	vi.mocked(writeRawStdout).mockClear();
+	for (const server of servers.splice(0)) {
+		server.closeAllConnections();
+		await new Promise<void>((done) => server.close(() => done()));
+	}
+	for (const dir of tempDirs.splice(0)) {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
-function sse(events: object[]): Response {
-	return new Response(
-		events.map((event) => `event: ${(event as { type: string }).type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
-		{ status: 200, headers: { "content-type": "text/event-stream" } },
-	);
+function sse(events: object[]): string {
+	return events
+		.map((event) => `event: ${(event as { type: string }).type}\ndata: ${JSON.stringify(event)}\n\n`)
+		.join("");
 }
 
-function refused(model: string): Response {
+function refused(model: string): string {
 	return sse([
 		{ type: "message_start", message: { id: "msg_refused", model, usage: { input_tokens: 1, output_tokens: 0 } } },
 		{ type: "message_delta", delta: { stop_reason: "refusal" }, usage: { output_tokens: 0 } },
@@ -55,7 +51,7 @@ function refused(model: string): Response {
 	]);
 }
 
-function answeredBy(model: string): Response {
+function answeredBy(model: string): string {
 	return sse([
 		{ type: "message_start", message: { id: "msg_fallback", model, usage: { input_tokens: 1, output_tokens: 0 } } },
 		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
@@ -66,89 +62,100 @@ function answeredBy(model: string): Response {
 	]);
 }
 
-function standIn(sent: SentRequest[]) {
-	return vi.fn(async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
-		const request = input instanceof Request ? input : new Request(input, init);
-		const body = (await request.json()) as SentRequest["body"];
-		sent.push({ beta: request.headers.get("anthropic-beta"), body });
-		const fallback = body.fallbacks?.[0]?.model;
-		return fallback ? answeredBy(fallback) : refused(body.model ?? "unknown");
+/** The stand-in Messages API on a loopback port; every request it gets is recorded in `sent`. */
+async function standIn(sent: SentRequest[]): Promise<string> {
+	const server = createServer((request, response) => {
+		const chunks: Buffer[] = [];
+		request.on("data", (chunk: Buffer) => chunks.push(chunk));
+		request.on("end", () => {
+			const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as SentRequest["body"];
+			const beta = request.headers["anthropic-beta"];
+			sent.push({ path: request.url ?? "", beta: Array.isArray(beta) ? beta.join(",") : beta, body });
+			const fallback = body.fallbacks?.[0]?.model;
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			response.end(fallback ? answeredBy(fallback) : refused(body.model ?? "unknown"));
+		});
 	});
+	servers.push(server);
+	await new Promise<void>((done) => server.listen(0, "127.0.0.1", () => done()));
+	return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-async function host(modelId: "claude-fable-5-2" | "claude-fable-5") {
-	directory = mkdtempSync(join(tmpdir(), "pi-print-refusal-"));
-	const credentials = new InMemoryCredentialStore();
-	await credentials.modify("anthropic", async () => ({ type: "api_key", key: "synthetic-key" }));
-	const createRuntime: CreateAgentSessionRuntimeFactory = async (options) => {
-		const modelRuntime = await ModelRuntime.create({
-			credentials,
-			modelsPath: null,
-			refreshOnCreate: false,
-			allowModelNetwork: false,
-		});
-		const created = await createAgentSession({
-			...options,
-			modelRuntime,
-			model: modelRuntime.getModel("anthropic", modelId),
-			thinkingLevel: "off",
-			noTools: "all",
-			settingsManager: SettingsManager.inMemory({
-				cacheWarming: "off",
-				compaction: { enabled: false },
-				retry: { enabled: false },
-			}),
-			resourceLoader: createTestResourceLoader(),
-		});
-		session = created.session;
-		return {
-			...created,
-			services: {
-				cwd: options.cwd,
-				agentDir: options.agentDir,
-				modelRuntime,
-				settingsManager: session.settingsManager,
-				resourceLoader: session.resourceLoader,
-				diagnostics: [],
-			},
-			diagnostics: [],
-		};
-	};
-	const created = await createRuntime({
-		cwd: directory,
-		agentDir: directory,
-		sessionManager: SessionManager.inMemory(),
+/** Runs `pi -p` once with the built-in Anthropic model, its requests going to `baseUrl`. */
+async function runPrint(modelId: string, baseUrl: string) {
+	const tempRoot = mkdtempSync(join(tmpdir(), "pi-print-refusal-"));
+	tempDirs.push(tempRoot);
+	const agentDir = join(tempRoot, "agent");
+	const projectDir = join(tempRoot, "project");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(projectDir, { recursive: true });
+	// Only the endpoint and a key: no fallback setting, so the model is the catalog's own.
+	writeFileSync(
+		join(agentDir, "models.json"),
+		JSON.stringify({ providers: { anthropic: { baseUrl, apiKey: "synthetic-key" } } }),
+	);
+	writeFileSync(
+		join(agentDir, "settings.json"),
+		JSON.stringify({ cacheWarming: "off", compaction: { enabled: false }, retry: { enabled: false } }),
+	);
+
+	// The key comes from models.json only.
+	const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" };
+	delete env.ANTHROPIC_API_KEY;
+	delete env.ANTHROPIC_OAUTH_TOKEN;
+
+	const child = spawn(
+		process.execPath,
+		[
+			"--import",
+			sourceResolverUrl,
+			cliPath,
+			"-p",
+			"--no-session",
+			"--no-tools",
+			"--thinking",
+			"off",
+			"--provider",
+			"anthropic",
+			"--model",
+			modelId,
+			"Say hello.",
+		],
+		{
+			cwd: projectDir,
+			env,
+			stdio: ["ignore", "pipe", "pipe"],
+		},
+	);
+	let stdout = "";
+	let stderr = "";
+	child.stdout.on("data", (chunk: Buffer) => {
+		stdout += chunk.toString("utf8");
 	});
-	return new AgentSessionRuntime(created.session, created.services, createRuntime);
+	child.stderr.on("data", (chunk: Buffer) => {
+		stderr += chunk.toString("utf8");
+	});
+	const exitCode = await new Promise<number | null>((done) => child.on("close", (code) => done(code)));
+	return { stdout, stderr, exitCode };
 }
 
-describe("print mode: a refusal from a built-in Claude model", () => {
-	it.each(["claude-fable-5-2", "claude-fable-5"] as const)(
+describe("pi -p: a refusal from a built-in Claude model", () => {
+	it.each(["claude-fable-5-2", "claude-fable-5"])(
 		"%s: the user gets the refusal error, and no other model answers",
 		async (modelId) => {
 			const sent: SentRequest[] = [];
-			vi.stubGlobal("fetch", standIn(sent));
-			const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-			const runtime = await host(modelId);
-			const turn = session;
+			const baseUrl = await standIn(sent);
 
-			const exitCode = await runPrintMode(runtime, { mode: "text", initialMessage: "Say hello." });
+			const { stdout, stderr, exitCode } = await runPrint(modelId, baseUrl);
 
-			// What the user sees: nothing on stdout, the refusal error on stderr, a failing exit code.
-			expect(vi.mocked(writeRawStdout)).not.toHaveBeenCalled();
-			expect(errors).toHaveBeenCalledWith("The model refused to complete the request");
+			// What the user sees: no answer from another model, the refusal error, a failing exit code.
+			expect(stdout).not.toContain("replacement answer");
+			expect(stderr).toContain("The model refused to complete the request");
 			expect(exitCode).toBe(1);
 			// What pi asked for: the requested model only, with no server-side fallback.
-			expect(sent).toHaveLength(1);
-			expect(sent[0].body.model).toBe(modelId);
+			expect(sent.map((request) => request.body.model)).toEqual([modelId]);
 			expect(sent[0].body.fallbacks).toBeUndefined();
 			expect(String(sent[0].beta)).not.toContain("server-side-fallback");
-			expect(turn?.state.messages.at(-1)).toMatchObject({
-				role: "assistant",
-				stopReason: "error",
-				errorMessage: "The model refused to complete the request",
-				content: [],
-			});
 		},
 	);
 });
