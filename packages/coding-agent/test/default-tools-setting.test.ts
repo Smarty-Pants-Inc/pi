@@ -453,6 +453,72 @@ describe("defaultTools setting", () => {
 			expect(session.getActiveToolNames().sort()).toEqual(["active_tool", "bash", "edit", "read", "write"]);
 			session.dispose();
 		});
+
+		function writeCutJournal(name: string, orphanMessage: Record<string, unknown>): string {
+			const journalPath = join(tempDir, name);
+			const lines = [
+				{
+					type: "session",
+					version: 3,
+					id: "cut-session",
+					timestamp: "2026-01-01T00:00:00.000Z",
+					cwd: tempDir,
+				},
+				{
+					type: "message",
+					id: "a1",
+					parentId: null,
+					timestamp: "2026-01-01T00:00:01.000Z",
+					message: {
+						role: "system",
+						content: "",
+						toolsAdded: toolReferences(["read", "bash", "edit", "write"]),
+						timestamp: 0,
+					},
+				},
+				'{"type":"message","id":"m1","parentId":"a1","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"user","content":"\\X","timestamp":0}}',
+				{
+					type: "message",
+					id: "m2",
+					parentId: "m1",
+					timestamp: "2026-01-01T00:00:03.000Z",
+					message: orphanMessage,
+				},
+			];
+			const text = lines.map((line) => (typeof line === "string" ? line : JSON.stringify(line))).join("\n");
+			writeFileSync(journalPath, `${text}\n`);
+			return journalPath;
+		}
+
+		// #11460
+		it("falls back to the default tools when a malformed line cuts the branch before its loadout", async () => {
+			const journalPath = writeCutJournal("cut-before-loadout.jsonl", {
+				role: "system",
+				content: "",
+				toolsAdded: toolReferences(["active_tool"]),
+				timestamp: 0,
+			});
+
+			const sessionManager = SessionManager.open(journalPath);
+			expect(sessionManager.getBranch().map((entry) => entry.id)).toEqual(["m2"]);
+
+			const session = await resume(sessionManager);
+			expect(session.getActiveToolNames().sort()).toEqual(["active_tool", "bash", "edit", "read", "write"]);
+			session.dispose();
+		});
+
+		it("keeps the default tools when the only system message on the branch patches the prompt", async () => {
+			const journalPath = writeCutJournal("cut-prompt-patch.jsonl", {
+				role: "system",
+				content: "",
+				sections: { model: "<model>Faux</model>" },
+				timestamp: 0,
+			});
+
+			const session = await resume(SessionManager.open(journalPath));
+			expect(session.getActiveToolNames().sort()).toEqual(["active_tool", "bash", "edit", "read", "write"]);
+			session.dispose();
+		});
 	});
 
 	it("applies through service-based session creation", async () => {
