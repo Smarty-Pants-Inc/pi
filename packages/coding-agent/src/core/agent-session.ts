@@ -3499,13 +3499,21 @@ export class AgentSession {
 	private _restoreToolsFromTranscript(modifiers: readonly string[] = []): void {
 		this._pendingToolNames.clear();
 		this._restoredToolNames.clear();
+		const branch = this.sessionManager.getBranch();
+		// A branch whose first entry has a parent is cut off from the start of the session, for
+		// example by a malformed line. Its declarations are deltas without their base.
+		const branchIsComplete = branch[0]?.parentId === null;
 		// All system messages on the branch, including those before a compaction. Compaction snapshots
 		// are derived from these, so replaying them gives the current loadout.
-		const systemMessages = this.sessionManager
-			.getBranch()
-			.flatMap((entry) => (entry.type === "message" && entry.message.role === "system" ? [entry.message] : []));
-		// No recorded loadout: keep the current tools.
-		if (systemMessages.length === 0) return;
+		const systemMessages = branch.flatMap((entry) =>
+			entry.type === "message" && entry.message.role === "system" ? [entry.message] : [],
+		);
+		// No recorded loadout: keep the current tools. System messages that only patch the prompt
+		// declare no tools either.
+		const hasRecordedLoadout = systemMessages.some(
+			(message) => (message.toolsAdded?.length ?? 0) > 0 || (message.toolsRemoved?.length ?? 0) > 0,
+		);
+		if (!branchIsComplete || !hasRecordedLoadout) return;
 		// Tools the branch ever added or removed. Removed tools stay inactive.
 		const mentioned = new Set(
 			systemMessages
