@@ -554,6 +554,8 @@ export async function processResponsesStream<TApi extends Api>(
 	// Tool calls whose output_item.done has not arrived yet.
 	const unfinishedToolCalls = new Set<ToolCall>();
 	const reasoningBlocksById = new Map<string, ThinkingContent>();
+	// Fork: refusal text of each text slot the model refused in. An entry, even an empty one, marks a refusal.
+	const refusals = new Map<TextContent, string>();
 	const applyMessagePhaseStopReason = (item: ResponseOutputItem): void => {
 		if (item.type === "message" && item.phase === "final_answer") {
 			output.stopReason = "stop";
@@ -709,6 +711,12 @@ export async function processResponsesStream<TApi extends Api>(
 		if (output.content.some((b) => b.type === "toolCall") && output.stopReason === "stop") {
 			output.stopReason = "toolUse";
 		}
+		// Fork: a refusal has status "completed"; end the turn as Anthropic's refusal stop reason does.
+		if (refusals.size > 0) {
+			output.rawStopReason = "refusal";
+			output.stopReason = "error";
+			output.errorMessage = [...refusals.values()].join("") || "The model refused to complete the request";
+		}
 	};
 
 	for await (const event of openaiStream) {
@@ -760,6 +768,8 @@ export async function processResponsesStream<TApi extends Api>(
 		} else if (event.type === "response.refusal.delta") {
 			const slot = getSlot(event.output_index, "text");
 			if (!slot) continue;
+			// Fork: mark the slot as refused.
+			refusals.set(slot.block, (refusals.get(slot.block) ?? "") + event.delta);
 			slot.block.text += event.delta;
 			stream.push({
 				type: "text_delta",
@@ -767,6 +777,11 @@ export async function processResponsesStream<TApi extends Api>(
 				delta: event.delta,
 				partial: output,
 			});
+		} else if (event.type === "response.refusal.done") {
+			// Fork: mark the slot as refused, also when no delta came.
+			const slot = getSlot(event.output_index, "text");
+			if (!slot) continue;
+			refusals.set(slot.block, refusals.get(slot.block) || event.refusal);
 		} else if (event.type === "response.function_call_arguments.delta") {
 			const slot = getSlot(event.output_index, "toolCall");
 			if (slot?.input.kind !== "json") continue;
@@ -806,6 +821,11 @@ export async function processResponsesStream<TApi extends Api>(
 				outputSlots.delete(event.output_index);
 			} else if (item.type === "message" && slot?.type === "text") {
 				slot.block.text = item.content?.map((c) => (c.type === "output_text" ? c.text : c.refusal)).join("") || "";
+				// Fork: a refusal part marks the slot as refused; its text is the complete refusal.
+				const parts = item.content?.filter((c) => c.type === "refusal") ?? [];
+				if (parts.length > 0) {
+					refusals.set(slot.block, parts.map((c) => c.refusal).join("") || (refusals.get(slot.block) ?? ""));
+				}
 				slot.block.textSignature = encodeTextSignatureV1(item.id, item.phase ?? undefined);
 				stream.push({
 					type: "text_end",

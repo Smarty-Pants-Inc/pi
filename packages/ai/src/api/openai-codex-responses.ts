@@ -106,6 +106,10 @@ function assertSuccessfulOutput(output: AssistantMessage): asserts output is Suc
 	if (output.stopReason === "pending") {
 		throw new Error("Codex stream ended without a stop reason");
 	}
+	// Fork: a refusal is the provider's answer, not a WebSocket transport failure.
+	if (output.rawStopReason === "refusal") {
+		throw new CodexApiError(output.errorMessage || "An unknown error occurred");
+	}
 	if (output.stopReason === "error" || output.stopReason === "aborted") {
 		throw new Error(output.errorMessage || "An unknown error occurred");
 	}
